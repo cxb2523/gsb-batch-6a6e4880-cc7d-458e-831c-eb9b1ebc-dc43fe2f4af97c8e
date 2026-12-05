@@ -500,11 +500,72 @@ async function main() {
   }
 
   // --- Region / Tissue Isolation & 3D Tile HUD ---
+  // Isolation is a presentation-only filter on the CURRENT label/tissue
+  // overlay: for labels it swaps the overlay LUT to a single-region slice,
+  // for tissues it rebuilds the RGBA composite. It never touches the base
+  // volume and never mutates the canonical label / probability buffers that
+  // exports read from. Every overlay/base lifecycle boundary routes through
+  // resetIsolationState() or resetIsolationPresentation() so the isolation
+  // HUD, the Stats panel selection and the overlay palette all reset together
+  // whenever a new segmentation arrives, a run fails/rolls back, or the base
+  // volume is replaced.
+  function syncStatsIsolationDom() {
+    const panel = $('statsPanel')
+    if (!panel) return
+    panel.querySelectorAll('.stat-row').forEach((rowEl) => {
+      const labelVal = Number(rowEl.dataset.label)
+      if (!Number.isFinite(labelVal)) return
+      const active =
+        isolatedLabel !== null
+          ? labelVal === isolatedLabel
+          : isolatedTissueIndex !== null
+            ? labelVal === isolatedTissueIndex
+            : false
+      rowEl.classList.toggle('is-isolated', active)
+      const btn = rowEl.querySelector('.stat-iso')
+      if (btn) {
+        btn.classList.toggle('active', active)
+        btn.setAttribute('aria-pressed', String(active))
+        btn.textContent = active ? 'isolated' : 'isolate'
+        const name =
+          rowEl.querySelector('.stat-name')?.textContent?.trim() || rowEl.dataset.name || ''
+        btn.setAttribute('aria-label', `${active ? 'Isolated' : 'Isolate'} ${name}`)
+      }
+    })
+  }
+
+  function hideIsolationHud() {
+    isolationHudData = null
+    isoHudEl.hidden = true
+    isoHudEl.replaceChildren()
+  }
+
+  // Clear isolation state + HUD + any live Stats selection. Used at teardown
+  // boundaries where the isolated overlay is removed/replaced immediately
+  // after (overlay swap, failed-run cleanup, base-volume replacement).
   function resetIsolationState() {
     isolatedLabel = null
     isolatedTissueIndex = null
-    isolationHudData = null
-    isoHudEl.hidden = true
+    hideIsolationHud()
+    syncStatsIsolationDom()
+  }
+
+  // Reset isolation while the current segmentation stays on screen: clear
+  // state/HUD/Stats selection and restore the overlay's full label palette
+  // (or the full tissue composite). Used when a new model run starts — so a
+  // run that fails before swapping overlays also rolls the isolated
+  // presentation back to the complete overlay — and by Esc.
+  function resetIsolationPresentation() {
+    const wasLabels = isolatedLabel !== null
+    const wasTissues = isolatedTissueIndex !== null
+    resetIsolationState()
+    if (wasLabels && seg?.kind === 'labels' && nv.volumes[1]) {
+      applyLabelIsolation()
+    } else if (wasTissues && seg?.kind === 'tissues' && seg.overlay) {
+      applyTissueIsolation()
+    } else {
+      drawIsolationHUD()
+    }
   }
 
   function buildIsolatedLabelLut(fullLut, labelVal) {
@@ -791,6 +852,12 @@ async function main() {
   async function runModel(entry) {
     if (!entry || entry.kind === 'divider' || busy || !nv.volumes.length) return
     setBusy(true)
+    // A new segmentation result must never inherit the previous region
+    // isolation. Reset the HUD, the Stats selection and the current overlay
+    // palette up front. If this run fails before swapping overlays, the
+    // catch rollback keeps the previous segmentation but now shows it in
+    // full color with no stale isolation state.
+    resetIsolationPresentation()
     progressEvents = []
     const progressTimeline = []
     const tStart = performance.now()
@@ -1086,11 +1153,21 @@ async function main() {
       setProgress(1)
       setStatusSegments([entry.shortLabel, `${(elapsedMs / 1000).toFixed(1)} s`, backend])
     } catch (error) {
+      // Failure rollback: never leave an isolation HUD / Stats selection /
+      // isolated LUT tied to a result that is being discarded.
+      resetIsolationState()
       if (!seg || clearedPrevious) {
         seg = null
         updateActiveModelBadge(null)
         restoreBgOpacity(false)
         await removeOverlays()
+      } else if (seg?.kind === 'labels' && nv.volumes[1]) {
+        // The previous segmentation survives a pre-swap failure; make sure
+        // its overlay is back to the complete palette after the start reset.
+        nv.volumes[1].colormapLabel = seg.fullLut
+        refreshOverlayOnly({ dataChanged: false, allowAffineFastPath: true })
+      } else if (seg?.kind === 'tissues' && seg.overlay) {
+        applyTissueIsolation()
       }
       setProgress(0)
       setStatusText('Segmentation failed')
@@ -2140,12 +2217,8 @@ async function main() {
 
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || busy || document.querySelector('dialog[open]')) return
-    if (isolatedLabel !== null) {
-      isolatedLabel = null
-      applyLabelIsolation()
-    } else if (isolatedTissueIndex !== null) {
-      isolatedTissueIndex = null
-      applyTissueIsolation()
+    if (isolatedLabel !== null || isolatedTissueIndex !== null) {
+      resetIsolationPresentation()
     }
   })
 
@@ -2246,6 +2319,15 @@ async function main() {
     get capabilities() { return capabilityReport },
     get progressEvents() { return progressEvents },
     get busy() { return busy },
+    // Observable isolation lifecycle state (label/tissue are mutually
+    // exclusive; hudVisible mirrors #isoHud.hidden).
+    get isolationState() {
+      return {
+        label: isolatedLabel,
+        tissue: isolatedTissueIndex,
+        hudVisible: !isoHudEl.hidden,
+      }
+    },
     runModelById: (id) => {
       const entry = findModelEntry(id)
       if (!entry) throw new Error(`Unknown model id: ${id}`)
@@ -2255,6 +2337,7 @@ async function main() {
     },
     isolateLabel,
     isolateTissue,
+    resetIsolation: () => resetIsolationPresentation(),
     openFileModal,
     openLocalFiles,
     openDroppedFiles: openLocalFiles,
