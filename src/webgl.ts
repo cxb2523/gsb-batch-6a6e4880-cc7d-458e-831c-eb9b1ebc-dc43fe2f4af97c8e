@@ -212,6 +212,8 @@ void main() {
 interface Cached {
   texture: WebGLTexture | null;
   used: number;
+  /** An image for this page is still being fetched or uploaded. */
+  loading: boolean;
 }
 
 function compile(gl: WebGLRenderingContext, type: number, source: string): WebGLShader {
@@ -272,6 +274,7 @@ class CurlSheet implements SheetRenderer {
   private last: SheetFrame | null = null;
   private tick = 0;
   private lost = false;
+  private destroyed = false;
 
   static create(doc: Document, shading: Shading, options: WebGLFoldOptions): CurlSheet | null {
     const canvas = doc.createElement("canvas");
@@ -345,10 +348,18 @@ class CurlSheet implements SheetRenderer {
     canvas.addEventListener("webglcontextlost", (event) => {
       event.preventDefault();
       this.lost = true;
+      // Every texture, buffer and program has gone with the context: drop the
+      // cache wholesale without calling into GL, which no longer answers.
+      // In-flight uploads see `lost` when they resolve and are discarded.
+      this.cache.clear();
+      this.uniforms.clear();
+      this.last = null;
     });
     canvas.addEventListener("webglcontextrestored", () => {
+      if (this.destroyed) return;
       this.lost = false;
-      this.uniforms.clear();
+      // The old GPU objects are dead; rebuild the program and the mesh, then
+      // put the two faces in play back onto the GPU from their images.
       this.cache.clear();
       this.setup();
       this.setFaces(this.pageOf(this.faces.resting), this.pageOf(this.faces.turned), this.spine);
@@ -430,6 +441,7 @@ class CurlSheet implements SheetRenderer {
   }
 
   setFaces(resting: PageRef | null, turned: PageRef | null, spine: "left" | "right"): void {
+    if (this.destroyed || this.lost) return;
     this.spine = spine;
     this.faces = { resting: resting ? pageKey(resting) : null, turned: turned ? pageKey(turned) : null };
     for (const page of [resting, turned]) if (page) this.load(page);
@@ -437,34 +449,69 @@ class CurlSheet implements SheetRenderer {
 
   /** Fetches a page's image onto the GPU, once. */
   private load(page: PageRef): void {
+    if (this.destroyed || this.lost) return;
     const key = pageKey(page);
-    const cached = this.cache.get(key);
-    if (cached) {
-      cached.used = ++this.tick;
-      return;
+    const existing = this.cache.get(key);
+    if (existing) {
+      existing.used = ++this.tick;
+      // A texture already on the GPU, or one on its way: nothing to do.
+      if (existing.texture || existing.loading) return;
+      existing.loading = true;
     }
-    const entry: Cached = { texture: null, used: ++this.tick };
+    const entry: Cached = existing ?? { texture: null, used: ++this.tick, loading: true };
     this.cache.set(key, entry);
     this.trim();
+
+    /** Whether the result may still be written to the cache for this page. */
+    const current = () =>
+      !this.destroyed &&
+      !this.lost &&
+      this.cache.get(key) === entry &&
+      (this.faces.resting === key || this.faces.turned === key);
+
     const upload = (source: Maybe<Source>) => {
-      if (!source || this.cache.get(key) !== entry || this.lost) return;
+      if (this.destroyed || this.lost || !source) {
+        this.rollback(key, entry);
+        return;
+      }
+      // The turn moved on, the entry was trimmed away, or the context went:
+      // the image belongs to no face in play, so it must not touch the cache
+      // or overwrite another page that now holds this slot.
+      if (!current()) {
+        this.discard(key, entry);
+        return;
+      }
       const gl = this.gl;
       const texture = gl.createTexture();
+      if (!texture) {
+        this.rollback(key, entry);
+        return;
+      }
       gl.bindTexture(gl.TEXTURE_2D, texture);
       try {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
       } catch {
         // A tainted or broken image: the page is drawn as blank paper.
         gl.deleteTexture(texture);
+        this.rollback(key, entry);
         return;
       }
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      // Re-check after the GL work: a context loss or destroy mid-call means
+      // the texture was never really ours to keep.
+      if (!current()) {
+        gl.deleteTexture(texture);
+        this.discard(key, entry);
+        return;
+      }
       entry.texture = texture;
+      entry.loading = false;
       if (this.last && (this.faces.resting === key || this.faces.turned === key)) this.draw(this.last);
     };
+    const failed = () => this.rollback(key, entry);
     const ready = (source: Maybe<Source>) => {
       // An image still loading is uploaded once it has.
       if (source && "complete" in source && !(source as HTMLImageElement).complete) {
@@ -474,14 +521,34 @@ class CurlSheet implements SheetRenderer {
     try {
       const result = this.options.texture(page);
       if (result && typeof (result as Promise<unknown>).then === "function") {
-        (result as Promise<Maybe<Source>>).then(ready, () => {});
+        (result as Promise<Maybe<Source>>).then(ready, failed);
       } else ready(result as Maybe<Source>);
     } catch {
-      // No image: blank paper.
+      // No image: blank paper, and another turn may try the page again.
+      failed();
     }
   }
 
-  /** Lets go of the images least recently needed. */
+  /**
+   * A fetch that produced no usable image leaves its slot free to be retried,
+   * rather than stuck forever on a texture-less, no-longer-loading entry.
+   */
+  private rollback(key: string, entry: Cached): void {
+    if (this.cache.get(key) === entry) this.cache.delete(key);
+  }
+
+  /**
+   * Drops a result that arrived too late: the page is no face in play. Any
+   * texture the entry already held is freed, and the slot is cleared so a
+   * later turn loads the page afresh rather than reading a stale blank.
+   */
+  private discard(key: string, entry: Cached): void {
+    if (this.cache.get(key) !== entry) return;
+    if (entry.texture) this.gl.deleteTexture(entry.texture);
+    this.cache.delete(key);
+  }
+
+  /** Lets go of the images least recently needed, never the two faces in play. */
   private trim(): void {
     const keep = Math.max(2, this.options.cache);
     if (this.cache.size <= keep) return;
@@ -489,19 +556,27 @@ class CurlSheet implements SheetRenderer {
       .filter(([key]) => key !== this.faces.resting && key !== this.faces.turned)
       .sort((a, b) => a[1].used - b[1].used);
     for (const [key, entry] of oldest.slice(0, this.cache.size - keep)) {
+      // In-flight uploads check the cache when they land and drop their image;
+      // anything already on the GPU is deleted there and then.
       if (entry.texture) this.gl.deleteTexture(entry.texture);
       this.cache.delete(key);
     }
   }
 
   clear(): void {
+    if (this.destroyed) return;
     for (const entry of this.cache.values()) if (entry.texture) this.gl.deleteTexture(entry.texture);
     this.cache.clear();
   }
 
   destroy(): void {
-    this.clear();
-    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    if (this.destroyed) return;
+    this.destroyed = true;
+    // All GPU images go first; pending uploads see `destroyed` and discard.
+    if (!this.lost) for (const entry of this.cache.values()) if (entry.texture) this.gl.deleteTexture(entry.texture);
+    this.cache.clear();
+    this.last = null;
+    if (!this.lost) this.gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 
   place(left: number, width: number, height: number): void {
@@ -533,6 +608,7 @@ class CurlSheet implements SheetRenderer {
   }
 
   draw(frame: SheetFrame): void {
+    if (this.destroyed) return;
     this.last = frame;
     const fold = foldGeometry(frame);
     const depth = foldDepth(frame.progress);
@@ -593,6 +669,9 @@ class CurlSheet implements SheetRenderer {
     gl.uniform1f(this.uniform("uDepth"), depth);
 
     const bind = (unit: number, name: string, has: string, key: string | null) => {
+      // Only a texture actually in the cache is bound. A face whose image is
+      // still loading, was trimmed or failed comes in with `has` 0, so the
+      // shader paints blank paper rather than reading a stale or empty slot.
       const texture = key ? (this.cache.get(key)?.texture ?? null) : null;
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, texture);
