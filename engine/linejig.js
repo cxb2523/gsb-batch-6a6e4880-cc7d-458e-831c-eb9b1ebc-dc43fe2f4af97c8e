@@ -76,6 +76,8 @@
    fig.png(opts), fig.vector(opts), fig.svg(opts) on the createFigure result, window.__linejig and a staged figure; embedded,
    {type: 'export', id, format: 'png' | 'bitmap' | 'svg' | 'vector' | 'duration' | 'script' | 'seek', opts} answers
    {type: 'export-result', id, ok, data}. An export renders offscreen and leaves the live view as it was.
+   fig.dispose() frees the figure (its listeners, loop, geometry, materials and renderer); a style file or add-on still
+   loading then does nothing more: no restyle, no wake, no ready/drawn to the host.
    Scrub (scroll stories; motion.md, "Scrub"): fig.scrub(t, { open, split }) puts the figure at progress t in [0, 1]:
    0 to split (default 0.75) is the stack intro, parts arriving in order over its first 85%, the hero's own intro move
    settling over the rest; split to 1 is
@@ -164,8 +166,8 @@ export function registerExtension(ext) { if (EXTS.includes(ext)) return; EXTS.pu
 /** Imports a style's add-on file once (resolved beside this file); resolves true once its styles are registered, false if it failed. */
 export function loadStyle(name) {
   const F = FILES[name]; if (!F) return Promise.resolve(!!STYLES[name]);
-  return F.p ||= import(F.url).then((m) => { m.install?.(CORE); F.ok = true; return true; },
-    (e) => { F.failed = true; console.warn(`Linejig: the ${name} style (${F.url.split('/').pop()}) did not load, so this figure stays in line art.`, e); return false; });
+  return F.p ||= import(F.url).then((m) => { m.install?.(CORE); F.ok = true; return true; })
+    .catch((e) => { F.failed = true; console.warn(`Linejig: the ${name} style (${F.url.split('/').pop()}) did not load, so this figure stays in line art.`, e); return false; });
 }
 // the feature add-ons, by option name: imported once, when a figure first turns one on
 const ADDONS = { shadow: ADDON('./addons/shadow.js') };
@@ -219,6 +221,7 @@ function mount(fig, host) {
   const RELEASE = fig.release ?? 1200, LIVE_AT = fig.liveAt ?? 2900, HERO = fig.HERO || {};
   const GLOWK = ((v) => v === false ? 0 : Number.isFinite(+v) ? clamp(+v) : 1)(Q.has('glow') ? Q.get('glow') : fig.glow ?? 1);   // the style's glow, scaled
   let STYLE, WANT = null;                                      // WANT: an add-on style asked for before its file arrived
+  let DEAD = false;                                            // dispose() ran: late callbacks (a style file arriving, an add-on loading) become no-ops
   const setStyle = (s) => { STYLE = (typeof s === 'object' && s) || STYLES[s] || STYLES.lineart; root.dataset.style = STYLE_NAMES.find((k) => STYLES[k] === STYLE) || 'custom'; };
   const isPro = (s) => typeof s === 'string' && !STYLES[s] && !!FILES[s];   // an add-on style, not loaded yet
   const S0 = STYLES[Q.get('style')] || FILES[Q.get('style')] ? Q.get('style') : fig.style || 'lineart';   // lineart is the default
@@ -232,7 +235,7 @@ function mount(fig, host) {
   if (Q.has('brand')) setBrand({ color: Q.get('brand'), color2: Q.get('brand2') });
   const CS = getComputedStyle(root);                          // live: one object, read whenever a tone is needed
   const sheet = () => CS.getPropertyValue('--plate').trim();
-  if (!STAGED && !sheet()) { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = new URL('./linejig.css', import.meta.url); l.onload = () => { paint(); built = ''; wake(); }; document.head.appendChild(l); }
+  if (!STAGED && !sheet()) { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = new URL('./linejig.css', import.meta.url); l.onload = () => { if (DEAD) return; paint(); built = ''; wake(); }; document.head.appendChild(l); }
 
   // ---------- the camera: orthographic axonometric, rest at azimuth 45, sin(elevation) 0.5; world z up ----------
   let S = 1, OX = 0, OY = 0, cs, sn, KE, ZF, DV = [0, 0, 1], W = 1, H = 1, PW = 1, CW = VW, CH = VH, FINE = true;
@@ -447,7 +450,7 @@ function mount(fig, host) {
   }
   // embedded: {type: 'drawn'} to the host once, after 'ready', when the first frame with the figure built in it is drawn
   let DRAWN = STAGED;
-  function drawn() { if (DRAWN || EXP.on || !groups.length || WANT) return; DRAWN = true; if (parent !== window) parent.postMessage({ type: 'drawn', id: fig.id }, '*'); }
+  function drawn() { if (DEAD || DRAWN || EXP.on || !groups.length || WANT) return; DRAWN = true; if (parent !== window) parent.postMessage({ type: 'drawn', id: fig.id }, '*'); }
   // a bucket's opacity (place() returns alpha): below 1, each of its meshes and lines draws with its own transparent
   // copy of its shared material, recoloured from it each frame, and its glow is scaled; at 1 the shared ones come back
   function fadeGroup(g, a) {
@@ -732,7 +735,7 @@ function mount(fig, host) {
     Object.assign(K, { t, ht: t - shift(), dt: 0, now });
     SIM.dirty = true; const st = (STATED = true, fig.state(K)), all = Object.values(st).map((v) => typeof v === 'number' ? v.toFixed(3) : String(v)).join('/');
     if (all !== LOOP.all) wake(); else LOOP.probe = setTimeout(peek, 64); }
-  function wake() { if (STAGED) { LOOP.still = 0; clearTimeout(LOOP.probe); LOOP.probe = 0; if (LOOP.paused) return; if (!LOOP.running) { LOOP.running = true; last = performance.now(); } host.stage.request(); return; }
+  function wake() { if (DEAD) return; if (STAGED) { LOOP.still = 0; clearTimeout(LOOP.probe); LOOP.probe = 0; if (LOOP.paused) return; if (!LOOP.running) { LOOP.running = true; last = performance.now(); } host.stage.request(); return; }
     if (FREEZE !== Infinity) return; LOOP.still = 0; clearTimeout(LOOP.probe); LOOP.probe = 0; if (LOOP.running || LOOP.paused) return; LOOP.running = true; last = performance.now(); LOOP.raf = requestAnimationFrame(loop); }
   function pause(auto) { if (LOOP.paused) return; LOOP.paused = true; LOOP.auto = !!auto; LOOP.at = performance.now(); cancelAnimationFrame(LOOP.raf); clearTimeout(LOOP.probe); LOOP.raf = 0; LOOP.running = false; }
   function resume() { if (!LOOP.paused || SCRUB.active) return; LOOP.paused = false; const gap = performance.now() - LOOP.at; start += gap; releasedAt &&= releasedAt + gap; wake(); }
@@ -740,6 +743,7 @@ function mount(fig, host) {
   for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'pointerleave', 'wheel', 'dblclick']) on(canvas, ev, wake, { passive: true });
   on(window, 'resize', wake); on(matchMedia('(prefers-color-scheme: dark)'), 'change', wake);
   function frame(drawNow = !STAGED) {
+    if (DEAD) return;                                          // disposed: the loop must not come back
     if (SCRUB.active) return;                                 // scrubbing: the host owns the clock
     if (NONE === 1) settled();
     const now = performance.now(), el = Math.min(now - start, FREEZE), gd = GRID.on && !REDUCED ? GRID_IN : 0, t = Math.max(0, el - gd), dt = Math.min(0.05, (now - last) / 1000); last = now;
@@ -1174,16 +1178,17 @@ function mount(fig, host) {
     if (SCRUB.active && !EXP.hold) showSeek();                 // scrubbing: the loop is held, so show the change now
   });
   // an add-on's option: its file is loaded first, then told (it rebuilds through X.rebuild)
-  function option(k, v) { loadAddon(k).then(() => { hook('option', k, v); wake(); }); }
+  function option(k, v) { loadAddon(k).then(() => { if (DEAD) return; hook('option', k, v); wake(); }); }
   // the dots settings live in linejig-pro.js; sent before it arrived, they wait there in order
   function setDots(v) { if (HX.length) hook('setDots', v); else DQ.push(v); }
   // a style by name: an add-on one not loaded yet is asked for (line art meanwhile) and shown once its file arrives
   function useStyle(s) {
+    if (DEAD) return;
     if (!isPro(s)) { WANT = null; restyle(s); return; }
     if (FILES[s].failed) return;
     WANT = s;
     loadStyle(s).then(() => {
-      if (WANT !== s) return; WANT = null;
+      if (DEAD || WANT !== s) return; WANT = null;
       if (STYLES[s]) { if (DRAWN && !STAGED) restyle(s); else { setStyle(s); fade(); paint(); built = ''; } }
       if (SCRUB.active && !EXP.hold) showSeek(); else if (FREEZE !== Infinity && !STAGED) frame(); else wake();
     });
@@ -1202,6 +1207,18 @@ function mount(fig, host) {
     if (late) { paint(); built = ''; wake(); }
   }
   const reattach = () => attach(true); MOUNTS.add(reattach); attach(false);
+  // dispose: everything this figure holds, freed (staged: stage.remove calls it). Afterwards the in-flight callbacks
+  // of style files and add-ons still loading do nothing: no restyle, no wake, no ready/drawn to the host (DEAD, above).
+  function dispose() {
+    if (DEAD) return; DEAD = true;
+    pause(false); AC.abort(); clearTimeout(EXP.timer); kbBlur(); MODE = 'turntable'; kbSync();
+    if (EXP.hold) { EXP.hold = false; dropExportScene(); }
+    clearGroups(); hook('dispose'); MOUNTS.delete(reattach); GRID.on = false; gridBuild(); GRID.mat.dispose();
+    for (const e of PM.values()) e.m.dispose(); PM.clear();
+    for (const m of [...Object.values(fills), ...Object.values(mats), gradMat]) m.dispose();
+    XR?.dispose(); XR = null;
+    if (!STAGED) { renderer.dispose(); renderer.forceContextLoss?.(); canvas.remove(); }
+  }
   if (STAGED) {                                               // the stage calls tick() each frame the plate is on screen, then draw()
     let began = false;                                       // a plate's clock starts when it is first on screen
     const tick = () => { if (!LOOP.running || LOOP.paused) return false; if (!began) { began = true; start = last = performance.now(); if (NONE) NONE = 1; } frame(false);
@@ -1210,14 +1227,6 @@ function mount(fig, host) {
     // prebuild: build the first frame's geometry now (a host calls it while the plate is still off screen); the clock does not start
     const prebuild = () => { if (began || built) return; const s0 = start; start = last = performance.now(); frame(false); start = s0; };
     // setIntro: another intro without a remount, played from the start; dispose: everything this plate holds, freed (stage.remove)
-    function dispose() {
-      pause(false); AC.abort(); clearTimeout(EXP.timer); kbBlur(); MODE = 'turntable'; kbSync();
-      if (EXP.hold) { EXP.hold = false; dropExportScene(); }
-      clearGroups(); hook('dispose'); MOUNTS.delete(reattach); GRID.on = false; gridBuild(); GRID.mat.dispose();
-      for (const e of PM.values()) e.m.dispose(); PM.clear();
-      for (const m of [...Object.values(fills), ...Object.values(mats), gradMat]) m.dispose();
-      XR?.dispose(); XR = null;
-    }
     const api = { K, el: host.el, tick, draw, wake, prebuild, dispose, get running() { return LOOP.running; }, replay, reset, setMode, setTheme, setIntro, setStyle: (s) => { useStyle(s); },
       setBrand: (v) => { if (setBrand(v)) { paint(); built = ''; } }, setGrid: (v) => { GRID.on = !!v; built = ''; }, option, setDots, click: (id) => heroClick(id), pause: () => pause(false), resume, layout: () => { layout(); frameCam(); built = ''; },
       get hits() { return hits; }, toClient, ...EXPORT };
@@ -1226,6 +1235,7 @@ function mount(fig, host) {
   }
   // ready and window.__linejig: a figure that opens in an add-on style announces itself once its file is in (or failed)
   const announce = () => {
+    if (DEAD) return;
     if (parent !== window) parent.postMessage({ type: 'ready', id: fig.id, intros: INTROS, styles: STYLE_NAMES, style: root.dataset.style, brand: BR.color, dots: hook('dots') ?? null, action: HERO.action || null, export: ['png', 'bitmap', 'svg', 'vector', 'duration', 'script', 'seek'], scrub: true, click: true }, '*');
     window.__linejig = { K, V, get live() { return live; }, get hover() { return over; }, get style() { return root.dataset.style; }, get hits() { return hits; },
       click: (id) => heroClick(id), toClient, replay, setMode, setStyle: useStyle,
@@ -1240,5 +1250,5 @@ function mount(fig, host) {
   else if (document.hidden) pause(true); else wake();
   if (SCRUB.url) scrub(0);
   if (!STAGED) on(window, 'resize', () => { if (SCRUB.active) requestAnimationFrame(() => SCRUB.active && showSeek()); });
-  return { K, replay: woken(replay), reset: woken(reset), setMode: woken(setMode), setIntro: woken(setIntro), click: woken(press), pause: () => pause(false), resume, ...EXPORT };
+  return { K, replay: woken(replay), reset: woken(reset), setMode: woken(setMode), setIntro: woken(setIntro), click: woken(press), pause: () => pause(false), resume, dispose, ...EXPORT };
 }
