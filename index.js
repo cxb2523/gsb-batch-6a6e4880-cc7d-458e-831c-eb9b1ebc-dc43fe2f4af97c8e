@@ -121,13 +121,17 @@ export default class Waveform {
   #pixelRatio = null
   #o = new Float64Array(4)    // query scratch
   #cols = new Float64Array(0) // per column [from, to, min, max, rms]
-  #ncols = 0                  // values #cols holds, of data #cver
-  #cver = -1
+  #ncols = 0                  // values #cols holds
   #spare = new Float64Array(0) // what the next #columns fills, reading the columns before from #cols
   #key = ''                   // state #cols was computed for
+  #dirtyAll = true            // the data changed outside every cached column: all must be recomputed
+  #dirtyFrom = 0              // [from, to) of the samples whose columns may be stale, when !#dirtyAll
+  #dirtyTo = 0
+  #pendingDirty = false       // data changed while the context was lost, before the cache could be rebuilt
   #buf = new Float32Array(0)  // texels
   #draw = null                // what #buf holds
   #tex = null
+  #texKey = ''                // viewport key (W, H, pixel ratio) #tex was sized for; '' after a loss or destroy
   #rows = 0
   #drawn = false
 
@@ -182,7 +186,7 @@ export default class Waveform {
     let size = Math.ceil(this.#n / B), v = this.#tree[0] = grow(this.#tree[0], size * 4)
     for (let k = 0; k < count * 4; k++) v[j0 * 4 + k] = leaves[k]
     this.#index(offset, offset + count * B, false)
-    this.#version++
+    this.#markDirty(offset, offset + count * B)
     this.#draw = null
     return this
   }
@@ -190,8 +194,14 @@ export default class Waveform {
   /** Let go of the samples of the whole chunks (65536) within [from, to), keeping what the pyramid knows of them: zoomed
    *  in there, the line has a gap till set() writes them again. */
   drop(from = 0, to = this.#n) {
-    for (let j = Math.ceil(from / C); (j + 1) * C <= Math.min(to, Math.ceil(this.#n / C) * C) && j < this.#chunks.length; j++) this.#chunks[j] = null
-    this.#version++
+    let hitFrom = -1, hitTo = -1
+    for (let j = Math.ceil(from / C); (j + 1) * C <= Math.min(to, Math.ceil(this.#n / C) * C) && j < this.#chunks.length; j++) {
+      if (this.#chunks[j] == null) continue
+      this.#chunks[j] = null
+      if (hitFrom < 0) hitFrom = j * C
+      hitTo = Math.min((j + 1) * C, this.#n)
+    }
+    if (hitFrom >= 0) this.#markDirty(hitFrom, hitTo)
     this.#draw = null
     return this
   }
@@ -210,9 +220,22 @@ export default class Waveform {
     }
     this.#n = Math.max(this.#n, end)
     this.#index(from, end)
-    this.#version++
+    this.#markDirty(from, end)
     this.#draw = null
     return this
+  }
+
+  // Columns spanning samples in [a, b) may have changed; the rest stay reusable. Merges with a mark already pending,
+  // and widens to all data where neither interval can be named (a fresh #load, a context loss, never-indexed data)
+  #markDirty(a = 0, b = this.#n) {
+    this.#version++
+    // a write or drop while the context is lost lands after #lost reset the cache, so its mark would be indistinguishable
+    // from a fresh state; remember it and widen the mark to everything when the context returns
+    if (this.gl.isContextLost()) this.#pendingDirty = true
+    if (this.#dirtyAll || !this.#ncols) return void (this.#dirtyAll = true)
+    if (this.#dirtyFrom === this.#dirtyTo) { this.#dirtyFrom = a; this.#dirtyTo = b; return }
+    this.#dirtyFrom = Math.min(this.#dirtyFrom, a)
+    this.#dirtyTo = Math.max(this.#dirtyTo, b)
   }
 
   /** Draw into the viewport, over what is there. */
@@ -224,12 +247,17 @@ export default class Waveform {
     if (!d.count) return this
     let { prog, vao, u } = program(gl)
     gl.activeTexture(gl.TEXTURE0)
-    if (!this.#tex || d.rows > this.#rows) {
+    // the texture belongs to the viewport and the texel set it was sized for: a canvas resize, a different viewport,
+    // a pixel-ratio change, or a row-count change as the data or range do rebuild it at the new dimensions and
+    // re-upload, never leaving a stale or wrongly sized texture in use
+    let texKey = `${W} ${H} ${this.#pr()}`
+    if (!this.#tex || this.#texKey !== texKey || d.rows !== this.#rows) {
       gl.deleteTexture(this.#tex)
       gl.bindTexture(gl.TEXTURE_2D, this.#tex = gl.createTexture())
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, TW, this.#rows = d.rows)
+      this.#texKey = texKey
       d.uploaded = false
     }
     else gl.bindTexture(gl.TEXTURE_2D, this.#tex)
@@ -286,7 +314,7 @@ export default class Waveform {
 
   /** Samples under the column at x (CSS px from the viewport's left): { from, to, min, max, rms } or null. */
   pick(x) {
-    let [X, , W] = this.#rect(), [r0, r1] = this.range, spp = (r1 - r0) / W
+    let [X, , W] = this.#rect(), [r0, r1] = this.range, spp = this.#spp(W)
     let c = Math.floor(((this.#viewport?.[0] ?? 0) + x) * this.#pr()) - X
     if (!(c >= 0 && c < W && spp > 0 && spp < Infinity)) return null
     if (spp > 1) {
@@ -302,7 +330,15 @@ export default class Waveform {
     this.canvas.removeEventListener?.('webglcontextrestored', this.#restored)
     if (!this.gl.isContextLost()) this.gl.deleteTexture(this.#tex)
     this.#tex = null
+    this.#texKey = ''
+    this.#rows = 0
     this.#draw = null
+    this.#key = ''
+    this.#ncols = 0
+    this.#spare = new Float64Array(0)
+    this.#dirtyAll = true
+    this.#dirtyFrom = this.#dirtyTo = 0
+    this.#pendingDirty = false
     this.#chunks = []
     this.#tree = []
     this.#n = 0
@@ -318,6 +354,10 @@ export default class Waveform {
     if (d.length > this.#n || d.length * 2 < this.#n) this.#tree = []
     this.#n = d.length
     this.#index(0, this.#n)
+    // every column derives from the new data: nothing cached before can answer for it
+    this.#dirtyAll = true
+    this.#dirtyFrom = this.#dirtyTo = 0
+    if (this.gl.isContextLost()) this.#pendingDirty = true
     this.#version++
   }
 
@@ -394,6 +434,13 @@ export default class Waveform {
 
   #pr() { return this.#pixelRatio || globalThis.devicePixelRatio || 1 }
 
+  // Samples per device pixel of the current view: the one threshold the renderer and pick() switch on, so the envelope
+  // and its column statistics give way to the sample line together
+  #spp(W = this.#rect()[2]) {
+    let [r0, r1] = this.range
+    return (r1 - r0) / W
+  }
+
   // Viewport in device px, GL origin: [x, y, w, h]
   #rect() {
     let gl = this.gl, H = gl.drawingBufferHeight
@@ -413,14 +460,18 @@ export default class Waveform {
   // Per-column stats for width W. Column c starts at sample ceil((q+c)·spp), q = floor(from / spp): anchored to
   // multiples of samples per pixel, so a pan moves whole columns. From 4 leaves per pixel, edges round to a leaf edge
   // (1/8 px off at most), so a column is whole pyramid nodes and costs O(log n) instead of two partial-leaf scans.
-  // A column's stats are its samples' alone: one over the same samples as a column before, the data unchanged, takes
-  // that one's, so a pan computes only the columns it brings in. The columns before are kept beside these, as many.
+  // A column's stats are its samples' alone: one over the same samples as a column before, the data it covers unchanged,
+  // takes that one's — a pan computes only the columns it brings in, and a set()/drop() recomputes only the columns
+  // whose sample range meets the written or freed interval. The columns before are kept beside these, as many.
   #columns(W) {
     let [r0, r1] = this.range, key = `${this.#version} ${r0} ${r1} ${W}`
     if (key === this.#key) return this.#cols
     let spp = (r1 - r0) / W, q = Math.floor(r0 / spp), n = this.#n, o = this.#o, snap = spp >= 4 * B
     let edge = c => snap ? Math.round(Math.ceil((q + c) * spp) / B) * B : Math.ceil((q + c) * spp)
-    let old = this.#cols, m = this.#cver === this.#version ? this.#ncols : 0
+    // a pending mark names the samples whose columns are stale; with no mark, every cached column is still valid. A
+    // full-invalidation mark (dirtyAll) simply matches every column, so the same intersection test governs both
+    let dFrom = this.#dirtyFrom, dTo = this.#dirtyTo, dirtyAll = this.#dirtyAll
+    let old = this.#cols, m = this.#ncols
     this.#cols = this.#spare.length >= W * 5 ? this.#spare : new Float64Array(W * 5)
     this.#spare = old
     let s = this.#cols, b = edge(0)
@@ -428,14 +479,20 @@ export default class Waveform {
       let a = Math.max(b, 0)
       b = edge(c + 1)
       let e = Math.min(b, n)
-      // the columns before run in the same order: the one starting here, if any
+      // the columns before run in the same order: the one starting here, if any. A column whose samples meet the dirty
+      // interval is never reused, even when its edges line up, so a local write or drop invalidates only what it can
+      // affect; with no pending mark, every edge-matching column carries over (a pan computes just what it brings in)
+      let stale = dirtyAll || a < dTo && e > dFrom
       while (j < m && old[j] < a) j += 5
-      if (j < m && old[j] === a && old[j + 1] === Math.max(a, e)) { for (let i = 0; i < 5; i++) s[k + i] = old[j + i]; continue }
+      if (!stale && j < m && old[j] === a && old[j + 1] === Math.max(a, e)) { for (let i = 0; i < 5; i++) s[k + i] = old[j + i]; continue }
       if (a < e) this.#stat(a, e, o)
       else o[0] = Infinity, o[1] = -Infinity, o[3] = 0
       s[k] = a; s[k + 1] = Math.max(a, e); s[k + 2] = o[0]; s[k + 3] = o[1]; s[k + 4] = o[3] && Math.sqrt(o[2] / o[3])
     }
-    this.#ncols = W * 5; this.#cver = this.#version
+    this.#ncols = W * 5
+    // the cache now answers for every change up to this version; the next change opens a fresh interval
+    this.#dirtyAll = false
+    this.#dirtyFrom = this.#dirtyTo = 0
     this.#key = key
     return s
   }
@@ -444,7 +501,7 @@ export default class Waveform {
   #fill(W, H) {
     let pr = this.#pr(), [r0, r1] = this.range, [a0, a1] = this.#amplitude, key = `${W} ${H} ${pr}`
     if (this.#draw?.key === key) return this.#draw
-    let spp = (r1 - r0) / W, ky = H / (a1 - a0), hw = Math.max(this.#thickness * pr / 2, .5), m = hw + 2
+    let spp = this.#spp(W), ky = H / (a1 - a0), hw = Math.max(this.#thickness * pr / 2, .5), m = hw + 2
     let d = this.#draw = { key, count: 0, rows: 0, line: 0, pps: 1 / spp, off: 0, hw, rad: 0, fade: 0, zero: 0, uploaded: false }
     if (!(spp > 0 && spp < Infinity && Math.abs(ky) < Infinity && H > 0)) return d
     // the middle of the amplitude range sits on a pixel center for odd line widths, on an edge for even, so silence is crisp
@@ -503,12 +560,26 @@ export default class Waveform {
   #lost = e => {
     e.preventDefault()
     programs.delete(this.gl)
+    // the GPU object is gone and the columns were computed for the old context's frames: on restore everything is
+    // rebuilt from the data and the pyramid, never from a texture or a column that predates the loss
     this.#tex = null
+    this.#texKey = ''
     this.#rows = 0
     this.#draw = null
+    this.#key = ''
+    this.#ncols = 0
+    this.#spare = new Float64Array(0)
+    this.#dirtyAll = true
+    this.#dirtyFrom = this.#dirtyTo = 0
+    this.#pendingDirty = false
   }
 
-  #restored = () => { if (this.#drawn) this.render() }
+  #restored = () => {
+    // data written or freed while lost invalidates every column the loss reset; rebuild the whole cache on the first
+    // frame, so the restored view never draws a column from before the loss
+    if (this.#pendingDirty) { this.#dirtyAll = true; this.#pendingDirty = false }
+    if (this.#drawn) this.clear().render()
+  }
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────

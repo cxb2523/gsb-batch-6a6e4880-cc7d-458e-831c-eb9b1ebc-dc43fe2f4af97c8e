@@ -174,6 +174,58 @@ test('context loss: no throws while lost, redraws on restore', async () => {
   assert.ok(r.ink > 100, 'drawn again after restore')
 })
 
+// ── cache and texture lifecycle ───────────────────────────────────────
+
+test('lifecycle: a local set() changes only the columns it touches; distant pixels stay byte-identical', async () => {
+  let r = await run('localEdit')
+  assert.equal(r.nbad, 0, `columns off the reference: ${JSON.stringify(r.bad)}`)
+  assert.ok(r.changed[0] >= 99 && r.changed[1] <= 141, `the changed columns meet the write: ${JSON.stringify(r.changed)}`)
+  assert.ok(r.changed[2] > 0 && r.changed[2] <= 44, `only the written columns changed: ${JSON.stringify(r.changed)}`)
+  assert.equal(r.farChanged, 0, 'pixels of columns away from the write are unchanged')
+})
+
+test('lifecycle: drop() leaves a gap zoomed into the freed chunks, the envelope stays exact from the peaks', async () => {
+  let r = await run('dropGap')
+  assert.equal(r.inkIn, 0, 'no ink over the freed samples in line mode')
+  assert.equal(r.nullPicks, r.totalPicks, 'pick() is null across the freed interval')
+  assert.ok(r.inkOut > 500, 'held samples beside the gap still draw')
+  assert.equal(r.nenvBad, 0, `envelope columns off the leaf reference: ${JSON.stringify(r.envBad)}`)
+  assert.ok(r.envInk > 100 && r.envChecked > 0, 'the envelope over freed chunks still draws from peaks')
+})
+
+test('lifecycle: viewport and pixel-ratio changes rebuild the texture at the new size and re-upload', async () => {
+  let r = await run('resizeTexture')
+  assert.deepEqual(r.first, [2048, 1], 'first texture: one texel row for a small view')
+  assert.ok(r.reused, 'an unchanged frame neither rebuilds nor re-uploads')
+  assert.ok(r.secondOk && r.second[0] === 2048, `rebuilt for the new viewport: ${JSON.stringify(r.storages)}`)
+  assert.ok(r.thirdOk && r.third[0] === 2048, 'rebuilt again for the new pixel ratio')
+  assert.ok(r.setReused, 'a local set re-uploads content without rebuilding the texture')
+  assert.ok(r.rightInk > 100, 'after returning to the full canvas, ink reaches its new right half')
+})
+
+test('lifecycle: continuous pans with reuse draw exactly what a full per-frame recompute draws', async () => {
+  let r = await run('panPixels')
+  assert.equal(r.worst, 0, `max channel difference across ${r.frames} panned frames: ${r.worst}`)
+  assert.equal(r.nbad, 0, 'reused columns differ from the brute-force reference')
+})
+
+test('lifecycle: after a context loss the restore rebuilds texture and columns, pixels match a fresh waveform', async () => {
+  let r = await run('losePixels')
+  assert.ok(r.storages >= 2, `a new texture is allocated on restore: ${r.storages} storages`)
+  assert.equal(r.worstFresh, 0, 'the restored frame, write while lost included, matches a fresh waveform pixel for pixel')
+  assert.equal(r.pickMismatch, 0, 'pick() columns are recomputed correctly after restore')
+  assert.ok(r.ink > 100, 'the restored frame draws')
+})
+
+test('lifecycle: the envelope/line switch and the column stats cross one sample per px together', async () => {
+  let r = await run('threshold')
+  for (let row of r) {
+    assert.equal(row.nbad, 0, `spp ${row.spp}: pick() off the ${row.envelope ? 'column-stats' : 'single-sample'} reference: ${JSON.stringify(row.mismatches[0])}`)
+    if (!row.envelope) assert.equal(row.minSpan, 1, `spp ${row.spp}: the line branch returns one sample per pick`)
+    assert.ok(row.ink > 100, `spp ${row.spp}: something is drawn`)
+  }
+})
+
 test('api: errors, getters, range follows push, data is referenced, destroy', async () => {
   let r = await run('api')
   assert.equal(r.ctor, 'TypeError', 'a canvas without WebGL2 throws')

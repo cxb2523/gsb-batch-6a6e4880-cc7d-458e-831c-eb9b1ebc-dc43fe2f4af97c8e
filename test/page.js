@@ -471,3 +471,205 @@ export function twoTone() {
   wf.canvas.remove()
   return out
 }
+
+// ── cache and texture lifecycle ─────────────────────────────────────────
+
+// A local set(): the columns whose sample range meets the written interval change, and only those; their pixels change,
+// the pixels of distant columns stay byte-identical, and every column still matches the brute-force reference
+export function localEdit() {
+  let W = 240, H = 80, n = 400000, r = random(71), d = noise(n, r)
+  let wf = new Waveform(canvas(W, H), { pixelRatio: 1, data: d, range: [0, W * 500] })
+  wf.render()
+  let before = read(wf.gl), colsBefore = []
+  for (let c = 0; c < W; c++) colsBefore.push(wf.pick(c + .5))
+  // rewrite samples fully inside the columns around x 100..140 with a level the noise never takes
+  let c0 = 100, c1 = 140, at = c0 * 500, len = (c1 - c0) * 500
+  let patch = new Float32Array(len).fill(.95)
+  d.set(patch, at)
+  wf.set(patch, at)
+  wf.clear().render()
+  let after = read(wf.gl), colsAfter = []
+  for (let c = 0; c < W; c++) colsAfter.push(wf.pick(c + .5))
+  let changed = [], farChanged = 0, bad = []
+  for (let c = 0; c < W; c++) {
+    let changedCol = JSON.stringify(colsBefore[c]) !== JSON.stringify(colsAfter[c])
+    if (changedCol) changed.push(c)
+    // shader joins reach a column or two over, so pixel equality is only demanded well away from the write
+    let far = c < c0 - 4 || c > c1 + 3
+    if (far) for (let y = 0; y < H; y++) {
+      let q = 4 * (y * W + c)
+      for (let i = 0; i < 4; i++) if (before.img[q + i] !== after.img[q + i]) { farChanged++; break }
+    }
+    // every column, near and far, still equals the reference over the rewritten data
+    let want = reference(i => d[i], n, wf.range, W, c)
+    if (!same(colsAfter[c], want)) bad.push({ c, got: colsAfter[c], want })
+  }
+  let span = [changed[0], changed.at(-1)]
+  wf.canvas.remove()
+  return { changed: [span[0], span[1], changed.length], farChanged, bad: bad.slice(0, 3), nbad: bad.length }
+}
+
+// drop() frees whole 65536 chunks: zoomed into the freed region the sample line leaves a gap (no ink, pick() null),
+// while the held samples beside it still draw; zoomed out past a leaf per pixel the envelope stays exact from the peaks
+export function dropGap() {
+  let W = 200, H = 80, n = 4 * 65536, r = random(81), d = noise(n, r), c = canvas(W, H)
+  let wf = new Waveform(c, { pixelRatio: 1, data: d })
+  wf.drop(65536, 2 * 65536) // free chunk 1
+  // line mode, one sample every 2 device px, centered on the freed chunk with held samples both sides
+  let spp = .5, r0 = 65536 - W * spp / 2, range = [r0, r0 + W * spp]
+  wf.clear().update({ range }).render()
+  let p = read(wf.gl), inkIn = 0, inkOut = 0, nullPicks = 0, totalPicks = 0
+  for (let x = 0; x < W; x++) {
+    let center = r0 + (x + .5) * spp, inside = center >= 65536 && center < 2 * 65536, a = 0
+    for (let y = 0; y < H; y++) a += p.a(x, y)
+    if (inside) { inkIn += a; if (wf.pick(x + .5) === null) nullPicks++; totalPicks++ }
+    else inkOut += a
+  }
+  // envelope mode past the snap threshold: columns over the freed chunk still carry their leaf peaks, exact
+  let spp2 = 1200, r2 = 65536 - 30000, range2 = [r2, r2 + W * spp2]
+  wf.clear().update({ range: range2 }).render()
+  let p2 = read(wf.gl), envInk = 0, envBad = [], envChecked = 0
+  let leafRef = c => {
+    let sp = (range2[1] - range2[0]) / W, q = Math.floor(range2[0] / sp)
+    let f = Math.round(Math.ceil((q + c) * sp) / 256) * 256, t = Math.round(Math.ceil((q + c + 1) * sp) / 256) * 256
+    let min = Infinity, max = -Infinity, sum = 0, k = 0
+    for (let j = f; j < t; j += 256) { // whole leaves, from the data the pyramid still holds
+      let hi = Math.min(j + 256, n)
+      for (let i = j; i < hi; i++) { let v = d[i]; if (Number.isNaN(v)) continue; if (v < min) min = v; if (v > max) max = v; sum += v * v; k++ }
+    }
+    return k ? { min, max, rms: Math.sqrt(sum / k) } : null
+  }
+  for (let x = 0; x < W; x++) {
+    let center = r2 + (x + .5) * spp2
+    if (center >= 65536 && center < 2 * 65536) {
+      for (let y = 0; y < H; y++) envInk += p2.a(x, y)
+      let got = wf.pick(x + .5), want = leafRef(x)
+      envChecked++
+      if (!got || !want || Math.abs(got.min - want.min) > 1e-6 || Math.abs(got.max - want.max) > 1e-6 || Math.abs(got.rms - want.rms) > 1e-5 * Math.max(1, want.rms))
+        envBad.push({ x, got, want })
+    }
+  }
+  wf.canvas.remove()
+  return { inkIn, inkOut, nullPicks, totalPicks, envInk, envBad: envBad.slice(0, 3), nenvBad: envBad.length, envChecked }
+}
+
+// A viewport or pixel-ratio change rebuilds the data texture at the new dimensions and re-uploads; same viewport and
+// data merely re-bind it. texStorage2D calls and their heights are counted by wrapping the context.
+export function resizeTexture() {
+  let c = canvas(200, 60), gl = c.getContext('webgl2', { preserveDrawingBuffer: true })
+  let storages = [], subUploads = 0, storage = gl.texStorage2D.bind(gl), sub = gl.texSubImage2D.bind(gl)
+  gl.texStorage2D = (target, levels, internal, width, height) => { storages.push([width, height]); return storage(target, levels, internal, width, height) }
+  gl.texSubImage2D = (...args) => { subUploads++; return sub(...args) }
+  let wf = new Waveform(gl, { pixelRatio: 1, data: noise(60000, random(91)) })
+  let size = () => storages.at(-1)
+  wf.render()
+  let first = size(), uploadsAfterFirst = subUploads
+  wf.render() // nothing changed: no new storage, no re-upload
+  let reused = storages.length === 1 && subUploads === uploadsAfterFirst
+  // explicit viewport change: rebuilt to the new viewport's dimensions
+  wf.update({ viewport: [10, 5, 120, 40] }).render()
+  let second = size(), secondOk = storages.length === 2
+  // pixel-ratio change at the same CSS viewport: device dimensions change, rebuilt again
+  wf.update({ pixelRatio: 2 }).render()
+  let third = size(), thirdOk = storages.length === 3
+  // a local set re-uploads content but, same viewport, does not rebuild
+  let storagesBeforeSet = storages.length, uploadsBeforeSet = subUploads
+  wf.set(new Float32Array(500).fill(.9), 1000).render()
+  let setReused = storages.length === storagesBeforeSet && subUploads > uploadsBeforeSet
+  // the drawing buffer's device size always matches what the rebuilt texture was drawn through: ink across the width
+  wf.update({ viewport: null, pixelRatio: 1 }).render()
+  let p = read(gl), rightInk = 0
+  for (let y = 0; y < p.h; y++) for (let x = (p.w * .75) | 0; x < p.w; x++) rightInk += p.a(x, y)
+  c.remove()
+  return { first, reused, second, secondOk, third, thirdOk, setReused, rightInk, storages }
+}
+
+// Continuous panning with the cache live must draw exactly what a full recompute (a waveform with an empty cache)
+// draws, and every reused column must equal the brute-force reference. The reference reuses one canvas and context,
+// constructing a fresh waveform per frame and destroying it, so the page never accumulates enough GL contexts to
+// force the live context to be lost
+export function panPixels() {
+  let W = 300, H = 70, n = 500000, d = noise(n, random(101), { nan: 2, inf: 3 }), walk = random(202)
+  let c = canvas(W, H), refC = canvas(W, H), live = new Waveform(c, { pixelRatio: 1, data: d }), worst = 0, frames = 0, nbad = 0
+  let spp = 37.3, from = -spp * W * .2
+  for (let k = 0; k < 30; k++) {
+    from += (walk() * 6 - 1.5) * spp
+    let range = [from, from + spp * W]
+    live.clear().update({ range }).render()
+    let a = read(live.gl).img
+    let ref = new Waveform(refC, { pixelRatio: 1, data: d, range })
+    ref.clear().render()
+    let b = read(ref.gl).img
+    ref.destroy()
+    for (let i = 0; i < a.length; i++) worst = Math.max(worst, Math.abs(a[i] - b[i]))
+    if (k % 4 === 0) for (let col = 0; col < W; col++) {
+      let want = reference(i => d[i], n, range, W, col)
+      if (!same(live.pick(col + .5), want)) nbad++
+    }
+    frames++
+  }
+  refC.remove(); c.remove()
+  return { worst, frames, nbad }
+}
+
+// A context loss discards the texture and the cached columns: after restore the frame is rebuilt from the data, pixel
+// for pixel as a fresh waveform would draw it, with a brand-new texture, correct pick() columns, and a write made while
+// lost reflected exactly as if it had been applied to a fresh waveform over the same data
+export async function losePixels() {
+  let W = 180, H = 60, n = 120000, d = noise(n, random(111)), c = canvas(W, H), range = [1000, 1000 + W * 40]
+  let wf = new Waveform(c, { pixelRatio: 1, data: d, range })
+  let gl = wf.gl, storages = 0, storage = gl.texStorage2D.bind(gl)
+  gl.texStorage2D = (...args) => { storages++; return storage(...args) }
+  wf.render()
+  let ext = gl.getExtension('WEBGL_lose_context')
+  let on = type => new Promise((res, rej) => { c.addEventListener(type, res, { once: true }); setTimeout(() => rej(Error(type + ' never fired')), 5000) })
+  let lost = on('webglcontextlost')
+  ext.loseContext()
+  await lost
+  await new Promise(res => setTimeout(res))
+  let patch = new Float32Array(300).fill(.7)
+  wf.set(patch, 5000) // inside the viewed range, while the context is lost
+  let restored = on('webglcontextrestored')
+  ext.restoreContext()
+  await restored
+  await new Promise(res => setTimeout(res))
+  wf.clear().render() // the restore already cleared; clear again so the probe is not blended over buffer residue
+  let after = read(gl)
+  // the reference is a fresh waveform built over the data with the same patch applied, never context-lost
+  let ref = new Float32Array(d); ref.set(patch, 5000)
+  let fresh = new Waveform(canvas(W, H), { pixelRatio: 1, data: ref, range }).render()
+  let freshImg = read(fresh.gl).img, worstFresh = 0
+  for (let i = 0; i < after.img.length; i++) worstFresh = Math.max(worstFresh, Math.abs(after.img[i] - freshImg[i]))
+  // every restored column matches the reference's column for the same CSS position
+  let pickMismatch = 0
+  for (let x = 0; x < W; x += 3) if (!same(wf.pick(x + .5), fresh.pick(x + .5))) pickMismatch++
+  let ink = 0
+  for (let i = 3; i < after.img.length; i += 4) ink += after.img[i] > 0
+  c.remove(); fresh.canvas.remove()
+  return { worstFresh, storages, pickMismatch, ink }
+}
+
+// Crossing one sample per pixel switches the envelope (column stats) and the sample line on the same threshold. Zoomed
+// out a pick is its column's edge-to-edge stats (a column just over a sample wide may hold one sample by integer edge
+// rounding); zoomed in it is always the single sample nearest the column center. Either side of the threshold, every
+// pick equals the brute-force reference, which branches on the same one-sample-per-pixel comparison
+export function threshold() {
+  let W = 200, H = 70, n = 80000, d = noise(n, random(121)), wf = new Waveform(canvas(W, H), { pixelRatio: 1, data: d })
+  wf.set(new Float32Array(800).fill(.9), 30000)
+  let out = []
+  for (let spp of [8, 4, 2, 1.5, 1.001, .999, .9, .5, .25]) {
+    let r0 = 28000, range = [r0, r0 + W * spp]
+    wf.clear().update({ range }).render()
+    let p = read(wf.gl), mismatches = [], spans = []
+    for (let x = 25; x < 175; x += 2) {
+      let c = x, got = wf.pick(x + .5), want = reference(i => d[i], n, range, W, c)
+      if (!same(got, want)) mismatches.push({ x, got, want })
+      if (got) spans.push(got.to - got.from)
+    }
+    let ink = 0
+    for (let i = 3; i < p.img.length; i += 4) ink += p.img[i] > 0
+    out.push({ spp, envelope: spp > 1, mismatches: mismatches.slice(0, 2), nbad: mismatches.length, minSpan: Math.min(...spans), ink })
+  }
+  wf.canvas.remove()
+  return out
+}
