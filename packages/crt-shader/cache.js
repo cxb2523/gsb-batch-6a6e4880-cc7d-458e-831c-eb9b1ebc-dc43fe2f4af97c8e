@@ -18,5 +18,12 @@ export class ByteCache {
     this.items.set(key,{value,bytes});this.bytes+=bytes;return true;
   }
   delete(key){const entry=this.items.get(key);if(entry){this.items.delete(key);this.bytes-=entry.bytes;this.dispose(entry.value);}}
-  clear(){for(const key of this.items.keys())this.delete(key);}
+  // Bulk drain used by context-loss and dispose. Account for every entry first so
+  // bytes/items are always zero, and isolate each disposer: a GPU release that
+  // throws (e.g. a context being torn down) must not strand the remaining caches.
+  clear(){
+    const entries=[...this.items.values()];
+    this.items.clear();this.bytes=0;
+    for(const entry of entries){try{this.dispose(entry.value);}catch{/* best-effort release during teardown */}}
+  }
 }

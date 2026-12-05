@@ -88,10 +88,20 @@ export class CRTRenderer {
     }
   }
   dispose(){
-    if(this.disposed)return;this.disposed=true;this.previous=null;
+    // Idempotent: the webglcontextlost handler, an explicit dispose() and the
+    // lost-context check inside render() can all reach this. Only the first call
+    // releases GPU resources; later calls are a no-op and never throw.
+    if(this.disposed)return;
+    this.disposed=true;this.previous=null;
     this.canvas.removeEventListener('webglcontextlost',this.onContextLost);
+    // Drain the output frames, source textures and render targets, plus the
+    // previous-frame reconstruction plan. Each clear() is failure-isolated so a
+    // single dead GL handle cannot leave bytes or entries behind.
     this.outputs.clear();this.sources.clear();this.targets.clear();
-    this.backend.dispose();this.canvas.width=this.canvas.height=1;
-    if(!this.gl.isContextLost())this.gl.getExtension('WEBGL_lose_context')?.loseContext();
+    try{this.backend?.dispose();}catch{/* programs/samplers vanish with a lost context */}
+    try{this.canvas.width=this.canvas.height=1;}catch{/* resizing a tearing-down canvas is best effort */}
+    try{
+      if(this.gl&&!this.gl.isContextLost())this.gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }catch{/* an already-lost context cannot be signalled again */}
   }
 }
