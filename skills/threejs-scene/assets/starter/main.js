@@ -1,6 +1,9 @@
 // Renderer, camera, post-processing, quality tiers, camera flights and the frame loop.
 //   ?light=morning|golden|night   ?view=front|corner|aerial   ?quality=high|balanced|fast
 //   ?record=1   hides the UI and plays a scripted tour on the page clock (see frame-capture)
+// Preset blends, quality tiers and this loop are wired together: bloom is recomputed from the
+// live night value every frame (transition.mjs), and a tier change only swaps the shadow map
+// size, leaving any running blend alone.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
@@ -10,6 +13,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { createEnvironment, U } from './env.js';
 import { buildScene } from './scene.js';
+import { bloomFor } from './transition.mjs';
 
 const params = new URLSearchParams(location.search);
 const RECORD = params.has('record');
@@ -84,13 +88,17 @@ addEventListener('resize', resize);
 
 // ---- quality tiers; drops one tier by itself if frames run long (never during a recording)
 const TIERS = ['high', 'balanced', 'fast'];
+const SHADOW_MAP = { high: 4096, balanced: 4096, fast: 2048 };
 let quality = TIERS.includes(params.get('quality')) ? params.get('quality') : 'high';
 function setQuality(q) {
+  if (!TIERS.includes(q)) throw new Error(`unknown quality tier "${q}"`);
   quality = q;
   pixelRatio = q === 'high' ? Math.min(devicePixelRatio, 2) : q === 'balanced' ? Math.min(devicePixelRatio, 1.5) : 1;
   gtao.enabled = q === 'high';
-  const ms = q === 'fast' ? 2048 : 4096;
-  if (env.sun.shadow.mapSize.x !== ms) { env.sun.shadow.mapSize.set(ms, ms); env.sun.shadow.map?.dispose(); env.sun.shadow.map = null; }
+  // env.setShadowMapSize disposes and reallocates the shadow map at the new size. It does not
+  // touch `from`/`to`/`t0`/`dur` in env.js, so a preset blend that is running keeps running,
+  // and the shadow frustum itself (see env.update) is independent of the map size.
+  env.setShadowMapSize(SHADOW_MAP[q]);
   resize();
 }
 setQuality(quality);
@@ -130,21 +138,27 @@ function stepFlight(now) {
   if (k >= 1) { flight = null; controls.enabled = !RECORD; controls.update(); }
 }
 
-// ---- UI
+// ---- UI: buttons, keyboard, and the recording tour all go through setLight, so a preset is
+// reached by the same path however it was triggered (and the tour's final frame matches a
+// manual switch)
 const buttons = [...document.querySelectorAll('[data-light]')];
-const pressLight = (name) => buttons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.light === name)));
-buttons.forEach((b) => b.addEventListener('click', () => { env.set(b.dataset.light); pressLight(b.dataset.light); }));
-pressLight(env.current);
+function setLight(name, seconds = 2.5) {
+  env.set(name, seconds);
+  buttons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.light === name)));
+}
+buttons.forEach((b) => b.addEventListener('click', () => setLight(b.dataset.light)));
+buttons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.light === env.current)));
 addEventListener('keydown', (e) => {
   const i = ['1', '2', '3', '4'].indexOf(e.key);
   if (i >= 0) flyTo(Object.keys(VANTAGE)[i]);
 });
 
-// ---- recording: a scripted tour driven by the page clock
+// ---- recording: a scripted tour driven by the page clock. The night switch uses setLight,
+// exactly as a click or the buttons do, so the recorded final frame is the same scene.
 if (RECORD) {
   controls.enabled = false;
   for (const el of document.querySelectorAll('.bar, .title')) el.style.display = 'none';
-  const TOUR = [[0.5, 'front'], [5, 'low'], [10, 'aerial'], [15, () => env.set('night', 3)], [16, 'corner']];
+  const TOUR = [[0.5, 'front'], [5, 'low'], [10, 'aerial'], [15, () => setLight('night', 3)], [16, 'corner']];
   let next = 0;
   window.__recordFrame = (t) => {
     while (next < TOUR.length && t >= TOUR[next][0]) {
@@ -153,7 +167,7 @@ if (RECORD) {
     }
   };
 }
-window.__app = { scene, camera, controls, renderer, env, flyTo, later, setQuality, VANTAGE, U };
+window.__app = { scene, camera, controls, renderer, env, flyTo, later, setQuality, setLight, bloom, gtao, VANTAGE, U, quality: () => quality, shadow: () => ({ mapSize: env.sun.shadow.mapSize.x, half: env.shadowFit().half, map: env.sun.shadow.map ? env.sun.shadow.map.width : null, blending: env.blending }) };
 
 let frames = 0, last = performance.now() / 1000;
 function frame() {
@@ -165,9 +179,11 @@ function frame() {
   if (!flight && controls.enabled) controls.update();
   env.update(camera, controls.target);
   world.update(now);
-  const night = U.uNight.value;
-  bloom.strength = 0.12 + 0.5 * night;
-  bloom.threshold = 0.9 - 0.15 * night;
+  // bloom is a function of the live night value, so it moves with the sky, fog and sun through
+  // every preset blend and is already correct when the blend ends (transition.mjs, bloomFor)
+  const b = bloomFor(U.uNight.value);
+  bloom.strength = b.strength;
+  bloom.threshold = b.threshold;
   composer.render();
   watchFrameTime(dt, now);
   if (++frames === 3) { document.getElementById('loader').classList.add('done'); window.__ready = true; }

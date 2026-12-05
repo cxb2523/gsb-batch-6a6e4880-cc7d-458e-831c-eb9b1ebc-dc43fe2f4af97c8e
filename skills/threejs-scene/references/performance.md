@@ -20,7 +20,7 @@ In the browser, `renderer.info` after one frame with `info.autoReset = false` gi
 
 1. **Instance repeated parts.** One `InstancedMesh` per part type. This is usually a 10x win on architecture, forests, crowds, traffic.
 2. **Merge static meshes** that share a material and never move (`mergeGeometries`).
-3. **Quality tiers.** Device pixel ratio is the largest single cost: `high` caps it at 2, `balanced` at 1.5, `fast` at 1. GTAO costs about as much as the rest of the frame; drop it in `balanced` or `fast` if needed. Shadow maps go from 4096 to 2048 in `fast`.
+3. **Quality tiers.** Device pixel ratio is the largest single cost: `high` caps it at 2, `balanced` at 1.5, `fast` at 1. GTAO costs about as much as the rest of the frame; drop it in `balanced` or `fast` if needed. Shadow maps go from 4096 to 2048 in `fast`. Changing a tier calls `env.setShadowMapSize()`: it reallocates the map at the new size without touching a running preset blend (the frustum comes from the view, see `lighting.md`).
 4. **Shadows.** Only things that cast visible shadows get `castShadow`: not small props, not distant buildings, not flat ground decals. Point-light shadows render six times (a cube); give at most one or two lights shadows.
 5. **Hide dark lights.** A light at intensity 0 still renders its shadow map.
 6. **Do not render idle frames.** When nothing animates and the camera is still, skip `composer.render()`. On a laptop this is the difference between a fan and silence.

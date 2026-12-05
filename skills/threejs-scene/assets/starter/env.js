@@ -1,7 +1,11 @@
 // Sky, sun, image-based light, fog, clouds and night. Presets blend smoothly; the shadow
 // camera follows what the viewer looks at and snaps to its texel grid so shadows never swim.
+// The blend, the shadow fit and the quality tier are kept in step through ./transition.mjs:
+// the frustum only takes stable quantized steps, its snap grid does not depend on the map
+// size, and setShadowMapSize rebuilds the map without touching the blend.
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
+import { shadowFit, snapToTexel } from './transition.mjs';
 
 // shared uniforms: every custom shader reads time, wind and night from here
 export const U = {
@@ -109,7 +113,9 @@ export function createEnvironment(renderer, scene, { preset = 'morning', scale =
 
   const cur = structuredClone(PRESETS[preset]);
   for (const k of COL) cur[k] = new THREE.Color(PRESETS[preset][k]);
-  let from = null, to = null, t0 = 0, dur = 1, envDirty = true, ticks = 0;
+  const tmp = new THREE.Color();
+  let from = null, to = null, toName = preset, t0 = 0, dur = 1, envDirty = true, ticks = 0;
+  let lastFit = null;
 
   function apply() {
     const sd = dirFrom(cur.skyEl, cur.az);
@@ -137,30 +143,62 @@ export function createEnvironment(renderer, scene, { preset = 'morning', scale =
   }
   apply(); regenEnv();
 
+  // Swap the shadow map allocation without touching the preset blend (which lives in `from`,
+  // `to`, `t0`, `dur` above). The reference to `shadow.map` (or the "neutral" placeholder
+  // lights rely on to keep their shader variant) breaks, which makes the renderer allocate a
+  // target at the new mapSize on its next shadow pass.
+  function setShadowMapSize(size) {
+    const s = Math.max(1, Math.round(size));
+    if (sun.shadow.mapSize.x === s && sun.shadow.mapSize.y === s) return false;
+    sun.shadow.mapSize.set(s, s);
+    sun.shadow.map?.dispose();
+    sun.shadow.map = null;
+    return true;
+  }
+
   return {
     sun, hemi, current: preset,
+    get blending() { return to !== null; },
+    get transition() { return to ? { from: toName, to, t0, dur } : null; },
+    // the last fitted frustum, for tests and for the tour/manual comparison
+    shadowFit() { return lastFit ?? { half: null, mapSize: sun.shadow.mapSize.x }; },
     set(name, seconds = 2.5) {
-      this.current = name;
+      if (!PRESETS[name]) throw new Error(`unknown light preset "${name}"`);
+      this.current = toName = name;
+      // the values in `cur` are already live: U.uNight, sky, fog, exposure, clouds and the
+      // shadow map size all read from it every frame, so a tier change and a blend cannot
+      // disagree about which preset is showing
       from = { ...cur }; for (const k of COL) from[k] = cur[k].clone();
       to = PRESETS[name]; t0 = performance.now() / 1000; dur = Math.max(seconds, 0.001);
       if (Math.abs(to.az - from.az) > 180) from.az += to.az > from.az ? 360 : -360;   // short way round
     },
+    setShadowMapSize,
     update(camera, target) {
       if (to) {
-        const k = Math.min((performance.now() / 1000 - t0) / dur, 1), e = k * k * (3 - 2 * k);
-        for (const n of NUM) cur[n] = THREE.MathUtils.lerp(from[n], to[n], e);
-        for (const c of COL) cur[c].copy(from[c]).lerp(new THREE.Color(to[c]), e);
+        const k = Math.min(Math.max((performance.now() / 1000 - t0) / dur, 0), 1), e = k * k * (3 - 2 * k);
+        // at the last frame copy the exact target values; an eased lerp otherwise stops a
+        // hair short (night 0.99997) and bloom, fog and lamps settle off their target
+        for (const n of NUM) cur[n] = k >= 1 ? to[n] : THREE.MathUtils.lerp(from[n], to[n], e);
+        for (const c of COL) {
+          if (k >= 1) cur[c].set(to[c]);
+          else cur[c].copy(from[c]).lerp(tmp.set(to[c]), e);
+        }
         apply();
         if (++ticks % 6 === 0 || k >= 1) envDirty = true;   // PMREM is costly: refresh every 6th frame
         if (k >= 1) to = null;
       }
       if (envDirty) { regenEnv(); envDirty = false; }
-      // shadow frustum sized to the view, centred on the target, snapped to whole texels
-      const half = THREE.MathUtils.clamp(camera.position.distanceTo(target) * 0.85, scale * 0.25, scale * 4);
+      // shadow frustum sized to the view, centred on the target, snapped to whole texels.
+      // half is one rung of a geometric ladder rooted at scene scale (each rung 6% wider), so a
+      // damped orbit does not change it, and it depends on nothing but the distance, so the
+      // same vantage always gets the same frustum. The centre snaps to the coarsest map's texels,
+      // so changing the map size in a tier change leaves the frustum where it was.
+      const mapSize = sun.shadow.mapSize.x;
+      const fit = shadowFit({ distance: camera.position.distanceTo(target), scale, mapSize });
+      lastFit = fit;
       const sc = sun.shadow.camera;
-      if (sc.right !== half) { sc.left = -half; sc.right = half; sc.top = half; sc.bottom = -half; sc.updateProjectionMatrix(); }
-      const texel = (2 * half) / sun.shadow.mapSize.x;
-      sun.target.position.set(Math.round(target.x / texel) * texel, 0, Math.round(target.z / texel) * texel);
+      if (sc.right !== fit.half) { sc.left = -fit.half; sc.right = fit.half; sc.top = fit.half; sc.bottom = -fit.half; sc.updateProjectionMatrix(); }
+      sun.target.position.set(snapToTexel(target.x, fit.snapGrid), 0, snapToTexel(target.z, fit.snapGrid));
       sun.position.copy(sun.target.position).addScaledVector(U.uSunDir.value, scale * 6);
       sun.target.updateMatrixWorld();
       dome.position.copy(camera.position);

@@ -9,7 +9,7 @@ A convincing 3D page is mostly light and proportion, not polygon count. The Whit
 
 ## Start from the starter
 
-`assets/starter/` is a complete, working scene (a round pavilion on a lawn) with everything below already wired. Copy it, keep `env.js`, `kit.js` and `main.js`, and replace `scene.js` with your subject.
+`assets/starter/` is a complete, working scene (a round pavilion on a lawn) with everything below already wired. Copy it, keep `env.js`, `kit.js`, `main.js` and `transition.mjs`, and replace `scene.js` with your subject.
 
 ```bash
 cp -r assets/starter my-scene && cd my-scene
@@ -23,6 +23,7 @@ python3 -m http.server 8000      # any static server; ES modules need http://, n
 | `env.js` | Sky, sun, image-based light, fog, clouds, night sky; three presets that blend; shadow fitting |
 | `kit.js` | Seeded RNG, canvas textures, instancing kit, lathe, arc, profile sweep with mitred corners |
 | `scene.js` | The example subject and every pattern worth copying |
+| `transition.mjs` | Pure shadow-fit and bloom formulas (no three.js import), shared by `env.js` and `main.js` and tested by `acceptance/unit.mjs` |
 
 URL parameters work out of the box: `?view=front|corner|low|aerial`, `?light=morning|golden|night`, `?quality=high|balanced|fast`, and `?record=1` for a frame-exact recording with `frame-capture`.
 
@@ -97,8 +98,31 @@ python3 <frame-capture>/scripts/record.py "http://127.0.0.1:8000/?record=1" tour
 
 ## Before calling it done
 
+- Run the starter's acceptance checks and keep them green (see below).
 - Every vantage at every light preset, on a laptop size and a phone (`site-check`).
 - No shadow acne, no shimmering shadow edges while orbiting, no z-fighting where surfaces meet (offset coplanar decals by 1 to 2 cm).
 - Nothing floats or sinks: check where every object meets the ground from a low vantage.
 - Frame time and draw calls inside budget.
 - If the subject is a real place, object or brand, label the page as an unofficial study and do not use logos.
+
+## Acceptance checks
+
+`acceptance/` holds two runnable checks for the pieces that are easy to break by accident: the
+shadow frustum swimming as the camera moves, a quality tier change disturbing a running preset
+blend, and the recorded tour ending on a different frame from a manual switch. Both can be run
+locally, and both are self-contained.
+
+```bash
+node skills/threejs-scene/acceptance/unit.mjs          # pure formulas, no browser, no deps
+python3 skills/threejs-scene/acceptance/browser.py     # Chromium + Playwright, real page
+```
+
+`unit.mjs` tests `transition.mjs`: bloom is a pure function of the night value with exact
+endpoints, the frustum only moves a ladder rung at a time (so a damped orbit does not retune it
+every frame), and the frustum and its snap centre do not move when the shadow map size changes.
+`browser.py` serves `assets/starter/` and drives the page on a paused virtual clock so every
+frame is exact, covering the three paths the starter must keep working: a normal preset switch,
+a quality change in the middle of a blend, and the `?record=1` tour compared frame for frame
+with a manual switch. Playwright launches its own Chromium; if the cache sits somewhere unusual
+(a redirected home, a hand-installed Python), it finds a build in the usual cache folders or
+uses `CHROME_PATH`.
