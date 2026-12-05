@@ -744,6 +744,11 @@ updateTexture(texture)
 >"RIGHT" | "LEFT" | "TOP"
 
 ```javascript
+removeTexture()
+```
+>Removes the texture of the isometric rectangle: the `pattern` node is detached from the SVG document and the fill falls back to the plain `fillColor`. Setting the `texture` property (or calling `updateTexture` with a `url`) afterwards creates a new pattern and wires the fill reference again. Assigning `undefined` or `null` to the `texture` property has the same effect. This method is available on every textured graphic (`IsometricRectangle`, `IsometricPath`, `IsometricCircle`, `IsometricPentagram`, `IsometricStarPolygon` and `IsometricText`).
+
+```javascript
 clear()
 ```
 >Cleans the isometric rectangle (removes all the path commands from the native SVG path element)

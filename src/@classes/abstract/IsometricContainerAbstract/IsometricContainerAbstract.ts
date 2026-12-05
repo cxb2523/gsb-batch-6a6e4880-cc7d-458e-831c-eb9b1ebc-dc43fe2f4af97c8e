@@ -1,5 +1,4 @@
 import { SVG_ELEMENTS } from '@constants';
-import { elementHasSVGParent } from '@utils/svg';
 import { IsometricElementAbstract } from '@classes/abstract/IsometricElementAbstract';
 import { IsometricGraphicAbstract } from '@classes/abstract/IsometricGraphicAbstract';
 
@@ -58,12 +57,16 @@ export abstract class IsometricContainerAbstract extends IsometricElementAbstrac
     }
 
     public update(): this {
-        if (elementHasSVGParent(this.element)) {
-            this._children.forEach((child: IsometricElementAbstract): void => {
-                child.data = this.data;
-                child.update();
-            });
-        }
+        // Always propagate the shared data (canvas dimensions and scale) to the
+        // children and let each child refresh itself. Child updates are
+        // themselves guarded by an SVG-parent check, so detached graphics do
+        // not write to the DOM. This is required for the root canvas as well:
+        // its own element is the root <svg>, whose parent is an HTML container
+        // and therefore does not match the SVG-parent check used by graphics.
+        this._children.forEach((child: IsometricElementAbstract): void => {
+            child.data = this.data;
+            child.update();
+        });
         return this;
     }
 
