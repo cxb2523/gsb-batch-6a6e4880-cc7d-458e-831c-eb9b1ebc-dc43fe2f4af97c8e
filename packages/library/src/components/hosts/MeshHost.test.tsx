@@ -77,4 +77,63 @@ describe('Meshes tests', () => {
         expect(box.highlightLayerParent).toBeTruthy();
         expect(highlightLayer.hasMesh(box)).toBeTruthy();
     });
+
+    test('should remove the mesh from the highlight layer when the mesh is unmounted', async () => {
+        const highlightLayerName = 'hl';
+        const boxName = 'box';
+        const { scene, rerender } = render(
+            <highlightLayer key={highlightLayerName} name={highlightLayerName}>
+                <box key={boxName} name={boxName} highlightLayer={{ color: Color3.Yellow() }} />
+            </highlightLayer>,
+        );
+        const highlightLayer = scene.getHighlightLayerByName(highlightLayerName) as HighlightLayer;
+        const box = scene.getMeshById(boxName) as BabylonEntity<MeshProps & Mesh>;
+        expect(highlightLayer.hasMesh(box)).toBeTruthy();
+        // remove only the mesh, the highlight layer must keep living
+        rerender(<highlightLayer key={highlightLayerName} name={highlightLayerName} />);
+        expect(scene.getMeshById(boxName)).toBeNull();
+        expect(scene.getHighlightLayerByName(highlightLayerName)).toBe(highlightLayer);
+        // the mesh is actually detached from the layer, not just parent-cleared
+        expect(highlightLayer.hasMesh(box)).toBeFalsy();
+        expect(box.highlightLayerParent).toBeUndefined();
+    });
+
+    test('should clear the highlight layer reference and observers of the mesh when the layer is unmounted', async () => {
+        const highlightLayerName = 'hl';
+        const boxName = 'box';
+        const otherBoxName = 'other-box';
+        // a mesh independent from the highlight layer must survive the layer disposal
+        const LayerView = ({ withLayer }: { withLayer: boolean }) => (
+            <>
+                {withLayer ? (
+                    <highlightLayer name={highlightLayerName}>
+                        <box name={boxName} highlightLayer={{ color: Color3.Yellow() }} />
+                    </highlightLayer>
+                ) : null}
+                <box key={otherBoxName} name={otherBoxName} />
+            </>
+        );
+        const { scene, rerender } = render(<LayerView withLayer={true} />);
+        const highlightLayer = scene.getHighlightLayerByName(highlightLayerName) as HighlightLayer;
+        const box = scene.getMeshById(boxName) as BabylonEntity<MeshProps & Mesh>;
+        const otherBox = scene.getMeshById(otherBoxName) as Mesh;
+        expect(box.highlightLayerParent).toBe(highlightLayer);
+        expect(highlightLayer.hasMesh(box)).toBeTruthy();
+        // the highlight layer holds render observers on the mesh while it is active
+        expect(box.onBeforeBindObservable.hasObservers()).toBeTruthy();
+        expect(box.onAfterRenderObservable.hasObservers()).toBeTruthy();
+
+        // unmount the highlight layer (and its child mesh): no stale reference must remain
+        rerender(<LayerView withLayer={false} />);
+        expect(scene.getHighlightLayerByName(highlightLayerName)).toBeNull();
+        expect(scene.getMeshById(boxName)).toBeNull();
+        expect(box.highlightLayerParent).toBeUndefined();
+        expect(highlightLayer.hasMesh(box)).toBeFalsy();
+        // the observers registered by the disposed layer must have been removed
+        expect(box.onBeforeBindObservable.hasObservers()).toBeFalsy();
+        expect(box.onAfterRenderObservable.hasObservers()).toBeFalsy();
+        // the unrelated mesh is untouched and still rendered
+        expect(scene.getMeshById(otherBoxName)).toBe(otherBox);
+        expect(otherBox.isDisposed()).toBeFalsy();
+    });
 });

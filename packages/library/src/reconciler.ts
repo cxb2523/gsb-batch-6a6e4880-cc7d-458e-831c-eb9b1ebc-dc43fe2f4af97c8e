@@ -1,12 +1,13 @@
 import { version } from 'react';
 import ReactReconciler, { type FiberRoot } from 'react-reconciler';
 import { DefaultEventPriority, NoEventPriority } from 'react-reconciler/constants';
-import type { AbstractMesh } from '@babylonjs/core';
+import type { BaseTexture, Material, Mesh } from '@babylonjs/core';
 import { isEqualWith } from 'lodash-es';
 import { Logger, BabylonPackages, isInstanceOf, builders, CollidingComponents } from '@dvmstudios/reactylon-common';
 import type { UpdatePayload, RootContainer, EngineContext, Instance, BabylonEntity } from '@types';
 import { Host, MaterialHost, TextureHost, MeshHost, AdvancedDynamicTextureHost, GuiHost, LightHost, CameraHost, GridHost /*, TransformNodeHost*/ } from './components/hosts';
 import ObjectUtils from '@utils/ObjectUtils';
+import { disposeMaterialSafely, disposeMeshSafely, disposeTextureSafely, isEntityDisposed, markEntityAsDisposed } from '@utils/DisposeUtils';
 import { BabylonElementsRetrievalMap, EntitiesRequiringParent, TransformKeysMap } from '@constants';
 import type { CoreHostProps, GuiHostProps } from '@props';
 import { inventory } from './core/inventory';
@@ -31,6 +32,29 @@ function isParentNeeded(child: BabylonEntity, parent: BabylonEntity) {
     return true;
 }
 
+function disposeEntity(child: Instance) {
+    const entity = child.entity;
+    if (!entity || isEntityDisposed(entity)) {
+        return;
+    }
+    const scene = (entity as { getScene?: () => RootContainer['scene'] }).getScene?.() ?? child.rootContainer.scene;
+    if (isInstanceOf(entity, 'AbstractMesh')) {
+        // meshes release their material/textures only when these are not shared
+        disposeMeshSafely(entity as Mesh, scene);
+    } else if (isInstanceOf(entity, 'Material')) {
+        // a material removed from the tree (e.g. standalone or via assignTo)
+        // is disposed only when no alive mesh still references it
+        disposeMaterialSafely(entity as Material, scene);
+    } else if (isInstanceOf(entity, 'BaseTexture')) {
+        // a texture removed from its parent material is disposed only when no
+        // other alive material (on any scene of the engine) still uses it
+        disposeTextureSafely(entity as BaseTexture, scene);
+    } else {
+        markEntityAsDisposed(entity);
+        entity.dispose?.(false, false);
+    }
+}
+
 function removeChild(parentInstance: Instance | RootContainer, child: Instance) {
     Logger.group('removeChild', [
         [`parentInstance: ${String(parentInstance.name)}`, parentInstance],
@@ -43,28 +67,9 @@ function removeChild(parentInstance: Instance | RootContainer, child: Instance) 
     parentInstance.children.splice(index, 1);
     //@ts-ignore
     child.entity.handlers?.removeChild?.(parentInstance.entity, child.entity, { siblingIndex: index });
-    const disposeMaterialsAndTextures = shouldDisposeMaterialsAndTextures(child);
-    child.entity!.dispose?.(false, disposeMaterialsAndTextures);
-}
-
-function shouldDisposeMaterialsAndTextures(_child: unknown) {
-    if (isInstanceOf(_child, 'AbstractMesh')) {
-        const child = _child as AbstractMesh;
-        // no material (i.e. "default material")
-        if (!child.material) {
-            return false;
-        }
-        const associatedMeshesToMaterial = Object.values(child.material.meshMap!);
-        // material associated to multple meshes
-        if (associatedMeshesToMaterial.length > 1) {
-            return false;
-        }
-        // material is associated to one mesh but not the current (instance) we are removing
-        if (associatedMeshesToMaterial[0]?.id !== child.id) {
-            return false;
-        }
-    }
-    return true;
+    // reference-aware disposal: shared materials/textures and resources owned by
+    // another scene are preserved (see DisposeUtils)
+    disposeEntity(child);
 }
 
 function prepareUpdate(instance: Instance, type: string, oldProps: CoreHostProps | GuiHostProps, newProps: CoreHostProps | GuiHostProps, internalHandle: any) {
