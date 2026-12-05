@@ -1,5 +1,7 @@
 import { EventBus } from "../core/index.js";
 
+const DEFAULT_WALLPAPER = "/assets/wallpaper.jpg";
+
 const GPU_SHADER = `
 struct Params { viewport: vec2f, image: vec2f, tint: vec4f };
 @group(0) @binding(0) var tex: texture_2d<f32>;
@@ -33,27 +35,74 @@ struct Params { count:u32, mode:u32, width:u32, unused:u32 };
 }`;
 
 /** A retained wallpaper surface and optional compute raster operations.
- * All renderer backends share source image and settings; no model state lives only on the GPU.
+ *
+ * Every wallpaper switch and every backend recovery travels the same chain:
+ *
+ *   settings "wallpaper" change (or init / direct loadImage)
+ *     -> loadImage: monotonic request token, decode with bundled fallback
+ *     -> commit only if this request is still the newest and the renderer is alive
+ *     -> uploadCurrentImage(): rebuild the texture/bind resources on the ACTIVE
+ *        backend from the retained `image` (never reused across loss/fallback)
+ *     -> invalidate(): one coalesced frame -> draw()
+ *
+ * Backend loss routes through `fallback()`, which tears down the dead backend,
+ * creates a fresh canvas/context and re-uploads the retained current image on
+ * the new backend. No model state lives only on the GPU.
  */
 export class DesktopRenderer extends EventBus {
   constructor(host, settings) {
     super();
     this.host = host;
-    this.settings = settings;
+    this.settings = settings ?? null;
     this.canvas = null;
     this.backend = "Initializing";
     this.device = null;
+    this.context = null;
+    this.gl = null;
+    this.glProgram = null;
+    this.glTexture = null;
+    this.pipeline = null;
+    this.filterPipeline = null;
+    this.uniform = null;
+    this.sampler = null;
+    this.bindGroup = null;
+    this.texture = null;
+    this.format = null;
     this.destroyed = false;
-    this.pending = false;
+    this.pendingFrame = false;
+    this.rafId = 0;
     this.image = null;
+    // Monotonic wallpaper request token. A request captures its token and may
+    // publish only while `version` still matches; superseded decodes are dropped.
     this.version = 0;
-    this.resources = [];
+    // Bumped on every backend activation/teardown so stale async setup bails out.
+    this.backendEpoch = 0;
     this.lifecycle = new AbortController();
-    this.observer = new ResizeObserver(() => this.invalidate());
-    this.observer.observe(host);
+    this.observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => this.invalidate())
+        : { observe() {}, disconnect() {} };
+    this.observer.observe?.(host);
+    // Own the wallpaper setting subscription so Personalization writes and
+    // direct callers share the race-safe reload chain. The subscription is
+    // removed by dispose() via this.lifecycle.
+    this.settings?.on?.(
+      "change",
+      (change = {}) => {
+        if (this.destroyed || change.key !== "wallpaper") return;
+        const url =
+          change.value ??
+          this.settings?.get?.("wallpaper", DEFAULT_WALLPAPER) ??
+          DEFAULT_WALLPAPER;
+        this.loadImage(url).catch((error) => {
+          if (!this.destroyed) this.emit("wallpaper-error", error);
+        });
+      },
+      this.lifecycle.signal,
+    );
   }
   newCanvas() {
-    this.canvas?.remove();
+    this.canvas?.remove?.();
     this.canvas = document.createElement("canvas");
     this.canvas.className = "desktop-wallpaper";
     this.canvas.setAttribute("aria-hidden", "true");
@@ -61,64 +110,93 @@ export class DesktopRenderer extends EventBus {
     return this.canvas;
   }
   async init() {
-    await this.loadImage(
-      this.settings.get("wallpaper", "/assets/wallpaper.jpg"),
-    );
-    const preferred = this.settings.get("renderer", "auto");
+    const url =
+      this.settings?.get?.("wallpaper", DEFAULT_WALLPAPER) ??
+      DEFAULT_WALLPAPER;
+    await this.loadImage(url);
+    if (this.destroyed) return this;
+    const preferred =
+      this.settings?.get?.("renderer", "auto") ?? "auto";
     if (preferred === "auto" || preferred === "webgpu") {
       try {
-        if (navigator.gpu) {
-          const adapter = await navigator.gpu.requestAdapter({
+        if (globalThis.navigator?.gpu) {
+          const adapter = await globalThis.navigator.gpu.requestAdapter({
             powerPreference: "low-power",
           });
+          if (this.destroyed) return this;
           if (adapter) {
-            this.device = await adapter.requestDevice();
+            const device = await adapter.requestDevice();
             if (this.destroyed) {
-              this.device.destroy();
+              device.destroy?.();
               return this;
             }
-            await this.initGPU();
-            this.backend = "WebGPU";
-            this.device.lost.then((info) => {
-              if (!this.destroyed) {
-                this.device = null;
-                this.emit("lost", info);
-                this.fallback();
-              }
-            });
+            this.device = device;
+            const epoch = ++this.backendEpoch;
+            try {
+              await this.initGPU(device, epoch);
+            } catch (error) {
+              if (this.destroyed) return this;
+              this.emit("diagnostic", error.message);
+              this.teardownBackend();
+            }
+            if (
+              !this.destroyed &&
+              this.backend === "WebGPU" &&
+              this.device === device
+            ) {
+              device.lost.then((info) => this.onDeviceLost(device, info));
+              this.emitReady();
+              this.invalidate();
+            }
           }
         }
-      } catch (e) {
-        this.emit("diagnostic", e.message);
-        this.device?.destroy();
-        this.device = null;
+      } catch (error) {
+        if (!this.destroyed) this.emit("diagnostic", error.message);
+        this.teardownBackend();
       }
     }
+    if (this.destroyed) return this;
     if (this.backend !== "WebGPU") this.fallback(preferred === "canvas2d");
-    this.emit("ready", this.backend);
-    this.invalidate();
     return this;
   }
-  async loadImage(url) {
+  /** Load a wallpaper URL. Resolves true when this request committed the image,
+   *  false when it was superseded or the renderer was disposed. Only the newest
+   *  request may publish; an older slow decode can never overwrite the new image. */
+  async loadImage(url = DEFAULT_WALLPAPER) {
     const version = ++this.version;
     const img = new Image();
     img.src = url;
     try {
       await img.decode();
     } catch {
-      if (url !== "/assets/wallpaper.jpg") {
-        img.src = "/assets/wallpaper.jpg";
-        await img.decode();
-      } else throw new Error("The desktop wallpaper could not be loaded.");
+      if (url !== DEFAULT_WALLPAPER) {
+        // Preserve the existing bundled-wallpaper fallback for bad/custom URLs.
+        img.src = DEFAULT_WALLPAPER;
+        try {
+          await img.decode();
+        } catch (fallbackError) {
+          if (version === this.version && !this.destroyed) throw fallbackError;
+          return false;
+        }
+      } else if (version === this.version && !this.destroyed) {
+        throw new Error("The desktop wallpaper could not be loaded.");
+      } else {
+        return false;
+      }
     }
-    if (this.destroyed || version !== this.version) return;
+    if (this.destroyed || version !== this.version) return false;
     this.image = img;
-    if (this.backend === "WebGPU") this.uploadGPU();
-    else if (this.backend === "WebGL2") this.uploadGL();
+    try {
+      this.uploadCurrentImage();
+    } catch (error) {
+      this.emit("diagnostic", error.message);
+      this.fallback(this.backend === "WebGL2");
+    }
     this.invalidate();
+    return true;
   }
-  async initGPU() {
-    const d = this.device,
+  async initGPU(device, epoch) {
+    const d = device,
       c = this.newCanvas(),
       ctx = c.getContext("webgpu");
     if (!ctx) throw new Error("WebGPU canvas unavailable");
@@ -138,6 +216,10 @@ export class DesktopRenderer extends EventBus {
       primitive: { topology: "triangle-list" },
     });
     const error = await d.popErrorScope();
+    // A dispose or backend transition while the pipeline was compiling means
+    // the captured setup is stale; do not publish it onto the live renderer.
+    if (this.destroyed || epoch !== this.backendEpoch || this.device !== d)
+      return;
     if (error) throw new Error(error.message);
     this.uniform = d.createBuffer({
       size: 32,
@@ -147,7 +229,8 @@ export class DesktopRenderer extends EventBus {
       magFilter: "linear",
       minFilter: "linear",
     });
-    this.uploadGPU();
+    this.backend = "WebGPU";
+    this.uploadCurrentImage();
   }
   textureSource(maximum) {
     const width = this.image.naturalWidth,
@@ -163,10 +246,10 @@ export class DesktopRenderer extends EventBus {
     return { source, width: source.width, height: source.height };
   }
   uploadGPU() {
-    if (!this.device || !this.image) return;
+    if (!this.device || !this.image || !this.pipeline) return;
     const d = this.device,
       source = this.textureSource(this.device.limits.maxTextureDimension2D);
-    this.texture?.destroy();
+    this.texture?.destroy?.();
     this.texture = d.createTexture({
       size: [source.width, source.height],
       format: "rgba8unorm",
@@ -180,6 +263,8 @@ export class DesktopRenderer extends EventBus {
       { texture: this.texture },
       [source.width, source.height],
     );
+    // Rebuild the bind group against the fresh view every upload; a bind group
+    // from a destroyed/lost texture or device must never be reused.
     this.bindGroup = d.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
       entries: [
@@ -189,12 +274,89 @@ export class DesktopRenderer extends EventBus {
       ],
     });
   }
+  /** Upload the retained current image to whichever backend is active.
+   *  Pure dispatch: throws if the active backend's upload fails so callers can
+   *  route the failure through the same fallback chain. */
+  uploadCurrentImage() {
+    if (this.destroyed || !this.image) return false;
+    if (
+      this.backend === "WebGPU" &&
+      this.device &&
+      this.context &&
+      this.pipeline
+    ) {
+      this.uploadGPU();
+      return true;
+    }
+    if (this.backend === "WebGL2" && this.gl && this.glProgram && this.glTexture) {
+      this.uploadGL();
+      return true;
+    }
+    if (this.backend === "Canvas 2D" && this.context) {
+      // Canvas 2D reads this.image directly in draw().
+      return true;
+    }
+    // Backend is still initializing or mid-transition; its activation tail
+    // calls uploadCurrentImage() once the new resources exist.
+    return false;
+  }
+  onDeviceLost(device, info) {
+    // The handler is attached to a specific device. If recovery already moved
+    // to another backend (or dispose ran), this late notification is stale.
+    if (this.destroyed || this.device !== device) return;
+    this.emit("lost", info);
+    this.fallback(false);
+  }
+  /** Tear down every resource owned by the current backend. The retained
+   *  `image` is intentionally kept so the replacement backend can re-upload it. */
+  teardownBackend() {
+    const device = this.device;
+    if (this.texture) {
+      try {
+        this.texture.destroy?.();
+      } catch {}
+    }
+    this.texture = null;
+    this.bindGroup = null;
+    this.pipeline = null;
+    // The compute pipeline belongs to the lost/abandoned device; drop it so
+    // filter() recomputes on the CPU (or a future device) instead of reusing it.
+    this.filterPipeline = null;
+    if (this.uniform) {
+      try {
+        this.uniform.destroy?.();
+      } catch {}
+    }
+    this.uniform = null;
+    this.sampler = null;
+    this.context = null;
+    if (device) {
+      try {
+        device.destroy?.();
+      } catch {}
+    }
+    this.device = null;
+    const gl = this.gl;
+    if (gl) {
+      try {
+        if (this.glProgram) gl.deleteProgram?.(this.glProgram);
+      } catch {}
+      try {
+        if (this.glTexture) gl.deleteTexture?.(this.glTexture);
+      } catch {}
+      this.gl = null;
+      this.glProgram = null;
+      this.glTexture = null;
+    }
+  }
   fallback(force2D = false) {
     if (this.destroyed) return;
-    this.backend = "Canvas 2D";
-    this.gl = null;
-    this.context = null;
+    this.backendEpoch++;
+    // Release the dead/old backend's textures, programs and device before the
+    // replacement canvas is created; no stale GPU object can survive here.
+    this.teardownBackend();
     const canvas = this.newCanvas();
+    let backend = "Canvas 2D";
     if (!force2D)
       try {
         const gl = canvas.getContext("webgl2", {
@@ -204,17 +366,35 @@ export class DesktopRenderer extends EventBus {
         });
         if (gl) {
           this.initGL(gl);
-          this.backend = "WebGL2";
+          backend = "WebGL2";
         }
       } catch (e) {
         this.emit("diagnostic", e.message);
+        this.teardownBackend();
         this.newCanvas();
       }
-    if (this.backend === "Canvas 2D") {
-      if (this.canvas.getContext("2d") === null) this.newCanvas();
-      this.context = this.canvas.getContext("2d", { alpha: false });
+    if (backend === "Canvas 2D") {
+      let ctx = this.canvas.getContext("2d", { alpha: false });
+      if (ctx === null || ctx === undefined) {
+        this.newCanvas();
+        ctx = this.canvas.getContext("2d", { alpha: false });
+      }
+      this.context = ctx;
     }
-    this.emit("ready", this.backend);
+    this.backend = backend;
+    try {
+      // The critical recovery step: re-upload the CURRENT image on the new
+      // backend instead of touching the old invalidated texture/bind group.
+      this.uploadCurrentImage();
+    } catch (error) {
+      this.emit("diagnostic", error.message);
+      if (backend === "WebGL2") {
+        // GL upload failed on the freshly built context: drop to Canvas 2D once.
+        this.fallback(true);
+        return;
+      }
+    }
+    this.emitReady();
     this.invalidate();
   }
   initGL(gl) {
@@ -244,19 +424,20 @@ export class DesktopRenderer extends EventBus {
     if (!gl.getProgramParameter(this.glProgram, gl.LINK_STATUS))
       throw new Error(gl.getProgramInfoLog(this.glProgram));
     this.glTexture = gl.createTexture();
-    this.uploadGL();
+    // Upload happens through uploadCurrentImage() once fallback has marked the
+    // backend active, so wallpaper switches and recovery share one path.
     this.canvas.addEventListener(
       "webglcontextlost",
       (e) => {
-        e.preventDefault();
-        this.fallback(true);
+        e.preventDefault?.();
+        if (!this.destroyed) this.fallback(true);
       },
       { signal: this.lifecycle.signal },
     );
   }
   uploadGL() {
     const gl = this.gl;
-    if (!gl || !this.image) return;
+    if (!gl || !this.image || !this.glTexture) return;
     gl.bindTexture(gl.TEXTURE_2D, this.glTexture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -271,11 +452,30 @@ export class DesktopRenderer extends EventBus {
       this.textureSource(gl.getParameter(gl.MAX_TEXTURE_SIZE)).source,
     );
   }
+  emitReady() {
+    if (this.destroyed) return;
+    this.emit("ready", this.backend);
+  }
+  scheduleFrame(callback) {
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      this.frameKind = "raf";
+      return globalThis.requestAnimationFrame(callback);
+    }
+    this.frameKind = "timer";
+    return setTimeout(callback, 0);
+  }
+  cancelScheduledFrame(id) {
+    if (this.frameKind === "timer") clearTimeout(id);
+    else if (typeof globalThis.cancelAnimationFrame === "function")
+      globalThis.cancelAnimationFrame(id);
+  }
   invalidate() {
-    if (this.pending || this.destroyed) return;
-    this.pending = true;
-    requestAnimationFrame(() => {
-      this.pending = false;
+    if (this.destroyed || this.pendingFrame) return;
+    this.pendingFrame = true;
+    this.rafId = this.scheduleFrame(() => {
+      this.pendingFrame = false;
+      this.rafId = 0;
+      if (this.destroyed) return;
       this.draw();
     });
   }
@@ -336,7 +536,11 @@ export class DesktopRenderer extends EventBus {
       }
     } catch (error) {
       this.emit("diagnostic", error.message);
-      this.fallback(true);
+      if (this.destroyed) return;
+      // Route a failed frame through the same recovery chain as device loss:
+      // WebGPU tries WebGL2 then Canvas 2D; a dead GL context goes to 2D.
+      if (this.backend === "WebGPU") this.fallback(false);
+      else if (this.backend === "WebGL2") this.fallback(true);
     }
   }
   async filter(imageData, mode = 0) {
@@ -427,17 +631,21 @@ export class DesktopRenderer extends EventBus {
     );
   }
   dispose() {
+    if (this.destroyed) return;
     this.destroyed = true;
+    this.backendEpoch++;
     this.lifecycle.abort();
-    this.observer.disconnect();
-    this.texture?.destroy();
-    this.uniform?.destroy();
-    this.device?.destroy();
-    if (this.gl) {
-      this.gl.deleteProgram(this.glProgram);
-      this.gl.deleteTexture(this.glTexture);
+    this.observer?.disconnect?.();
+    if (this.rafId) {
+      try {
+        this.cancelScheduledFrame(this.rafId);
+      } catch {}
     }
-    this.canvas?.remove();
+    this.pendingFrame = false;
+    this.rafId = 0;
+    this.teardownBackend();
+    this.canvas?.remove?.();
+    this.canvas = null;
   }
 }
 

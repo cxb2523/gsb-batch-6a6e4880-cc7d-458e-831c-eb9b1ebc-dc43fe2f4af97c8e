@@ -330,3 +330,23 @@ test("Task Scheduler executes a due one-time task and records completion", async
   desktop.settings.set("scheduledTasks", []);
   for (const win of [...desktop.wm.windows]) await win.forceClose();
 });
+
+test("Personalization wallpaper writes reload the renderer image and keep the backend", async () => {
+  const renderer = desktop.renderer;
+  assert.equal(renderer.backend, "Canvas 2D");
+  assert.equal(desktop.host.dataset.renderer, "Canvas 2D");
+  // Two synchronous writes while both mock decodes resolve immediately: the
+  // renderer's request token must let only the newest URL commit.
+  desktop.settings.set("wallpaper", "/assets/lake.jpg");
+  desktop.settings.set("wallpaper", "/assets/forest.jpg");
+  await settle();
+  assert.equal(renderer.image.src, "/assets/forest.jpg");
+  assert.equal(desktop.settings.get("wallpaper"), "/assets/forest.jpg");
+  // The backend selection is untouched by a wallpaper swap (A1 expectation).
+  assert.equal(renderer.backend, "Canvas 2D");
+  assert.equal(desktop.host.dataset.renderer, "Canvas 2D");
+  // A later single switch still reloads and commits.
+  desktop.settings.set("wallpaper", "/assets/wallpaper.jpg");
+  await settle();
+  assert.equal(renderer.image.src, "/assets/wallpaper.jpg");
+});

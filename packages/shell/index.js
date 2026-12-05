@@ -295,10 +295,9 @@ export async function createDesktop(root) {
       settings.get("glassColor", "88,157,178"),
     );
     if (key === "sidebar" || key === "gadgets") makeSidebar(desktop);
-    if (key === "wallpaper")
-      desktop.renderer
-        .loadImage(settings.get("wallpaper", "/assets/wallpaper.jpg"))
-        .catch((e) => desktop.dialog.error(e));
+    // Wallpaper changes are subscribed inside DesktopRenderer itself so that
+    // setting writes, direct loads and backend fallbacks share one race-safe
+    // load -> commit -> upload -> draw chain.
     if (key === "volume") desktop.volume = settings.get("volume", 70);
     if (key === "muted") desktop.muted = settings.get("muted", false);
   };
@@ -342,6 +341,11 @@ export async function createDesktop(root) {
     (backend) => {
       host.dataset.renderer = backend;
     },
+    lifecycle.signal,
+  );
+  desktop.renderer.on(
+    "wallpaper-error",
+    (error) => desktop.dialog.error(error),
     lifecycle.signal,
   );
   desktop.renderer.init().catch((error) => {
