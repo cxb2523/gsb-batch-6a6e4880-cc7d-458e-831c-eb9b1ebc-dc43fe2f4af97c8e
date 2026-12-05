@@ -1,4 +1,11 @@
 import { CLOUD_MAP_GLSL, CLOUD_PROBE_GLSL, cloudFragment, makeCloudNoise } from './clouds';
+import {
+  decideCloudRefresh,
+  PROBE_REFRESH_INTERVAL,
+  snapshotCloudCamera,
+  VIEW_REFRESH_INTERVAL,
+  type CloudCameraSnapshot,
+} from './cloudRefresh';
 import { buildPalms } from './palms';
 import type { SceneInputs } from './scene';
 import { lightningChannels } from './lightning';
@@ -1206,6 +1213,10 @@ export class WeatherRenderer {
   private cloudViewBasis = new Float32Array(9);
   private cloudViewTan: [number, number] = [1, 1];
   private nextCloudView = 0;
+  private cloudCamera: CloudCameraSnapshot | null = null;
+  private cloudInvalidated = true;
+  // Debug counters surfaced on (globalThis as any).weatherClouds for manual checks.
+  private cloudDrawStats = { probe: 0, view: 0, lastProbeReasons: [] as string[], lastViewReasons: [] as string[] };
   private coastHalfSize = 640;
 
   private elapsed = 0;
@@ -1377,6 +1388,13 @@ export class WeatherRenderer {
       gl.vertexAttribPointer(loc, count, gl.FLOAT, false, 40, offset);
     }
     gl.bindVertexArray(null);
+
+    // Browser-side verification hook: read window.weatherClouds after dragging,
+    // switching presets, striking lightning or taking a 4K shot.
+    (globalThis as { weatherClouds?: unknown }).weatherClouds = {
+      getStats: () => this.getCloudDebug(),
+      invalidate: () => this.invalidateClouds(),
+    };
   }
 
   private buildArchiveMesh(mesh: SceneInputs['land'], instances?: Float32Array): WebGLVertexArrayObject {
@@ -1758,6 +1776,33 @@ export class WeatherRenderer {
     return this.gl.isContextLost();
   }
 
+  /**
+   * Force both cloud textures to redraw on the next frame regardless of the
+   * throttle windows. Used when the camera is teleported by a preset so the
+   * sky, terrain cloud shadows, sea reflections and any screenshot all use
+   * clouds rendered from the current camera.
+   */
+  invalidateClouds(): void {
+    this.cloudInvalidated = true;
+  }
+
+  /** Read-only refresh diagnostics for debugging and headless verification. */
+  getCloudDebug(): Readonly<{
+    probeDraws: number;
+    viewDraws: number;
+    lastProbeReasons: readonly string[];
+    lastViewReasons: readonly string[];
+    viewSize: [number, number];
+  }> {
+    return {
+      probeDraws: this.cloudDrawStats.probe,
+      viewDraws: this.cloudDrawStats.view,
+      lastProbeReasons: this.cloudDrawStats.lastProbeReasons,
+      lastViewReasons: this.cloudDrawStats.lastViewReasons,
+      viewSize: [this.cloudViewWidth, this.cloudViewHeight],
+    };
+  }
+
   capture4K(cam: CameraState, state: WeatherRuntimeState): Promise<Blob> {
     const gl = this.gl;
     if (gl.isContextLost()) return Promise.reject(new Error('WebGL context is lost'));
@@ -1781,6 +1826,10 @@ export class WeatherRenderer {
         canvas.width = width;
         canvas.height = height;
         if (!gl.isContextLost()) {
+          // The 4K frame rebuilt both textures at the temporary resolution;
+          // invalidating guarantees the restored frame redraws its probe and
+          // cloud view from the current camera instead of sampling stale ones.
+          this.invalidateClouds();
           this.render(0, cam, state);
         }
       }
@@ -1817,24 +1866,51 @@ export class WeatherRenderer {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cw, ch, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     }
     const lightning = state.lightning.flashIntensity > 0.02;
-    const refreshProbe = still || this.elapsed + dt * 0.20 >= this.nextCloudUpdate || lightning;
-    const old = this.cloudViewBasis;
-    const facing = old[6] * forward[0] + old[7] * forward[1] + old[8] * forward[2];
     const overscan = 1.08;
     const tanY = tanHalfFov * overscan;
-    const refreshView = still || this.elapsed + dt * 0.20 >= this.nextCloudView || facing < 0.998 ||
-      Math.abs(tanY - this.cloudViewTan[1]) > 0.008 || resizeCloudView || lightning;
+    const tanX = tanY * aspect;
+    // One decision for both textures, driven by orientation, FOV, aspect,
+    // canvas size, lightning, fixed throttles and camera teleports.
+    const decision = decideCloudRefresh({
+      elapsed: this.elapsed,
+      dt,
+      still,
+      lightning,
+      resize: resizeCloudView,
+      force: this.cloudInvalidated,
+      camPos: cam.pos,
+      forward,
+      right,
+      tanX,
+      tanY,
+      prev: this.cloudCamera,
+      nextProbeAt: this.nextCloudUpdate,
+      nextViewAt: this.nextCloudView,
+    });
+    const refreshProbe = decision.refreshProbe;
+    const refreshView = decision.refreshView;
     if (refreshView) {
-      old.set(right, 0);
-      old.set(up, 3);
-      old.set(forward, 6);
-      this.cloudViewTan[0] = tanY * aspect;
+      const basis = this.cloudViewBasis;
+      basis.set(right, 0);
+      basis.set(up, 3);
+      basis.set(forward, 6);
+      this.cloudViewTan[0] = tanX;
       this.cloudViewTan[1] = tanY;
-      this.nextCloudView = this.elapsed + 1 / 40;
+      // A camera-driven redraw happens immediately; the throttle only paces
+      // routine refreshes while the camera is quiet.
+      this.nextCloudView = this.elapsed + VIEW_REFRESH_INTERVAL;
     }
     if (refreshProbe || refreshView) {
       this.drawClouds(cam, state, refreshProbe, refreshView);
-      if (refreshProbe) this.nextCloudUpdate = this.elapsed + 1 / 24;
+      if (refreshProbe) this.nextCloudUpdate = this.elapsed + PROBE_REFRESH_INTERVAL;
+      this.cloudDrawStats.probe += Number(refreshProbe);
+      this.cloudDrawStats.view += Number(refreshView);
+      this.cloudDrawStats.lastProbeReasons = decision.probeReasons;
+      this.cloudDrawStats.lastViewReasons = decision.viewReasons;
+      // The textures now match this frame's camera; remember it and clear any
+      // pending invalidation (including the one raised by a 4K capture).
+      this.cloudCamera = snapshotCloudCamera({ camPos: cam.pos, forward, right, tanX, tanY });
+      this.cloudInvalidated = false;
     }
     gl.viewport(0, 0, w, h);
 

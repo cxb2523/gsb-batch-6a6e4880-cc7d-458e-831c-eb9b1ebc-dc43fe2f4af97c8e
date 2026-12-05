@@ -389,6 +389,9 @@ export default function App() {
     camRef.current.pos = [...p.pos];
     camRef.current.yaw = p.yaw;
     camRef.current.pitch = p.pitch;
+    // Teleport: redraw the probe and camera-facing cloud layer immediately on
+    // the next frame instead of waiting for the fixed refresh throttles.
+    rendererRef.current?.invalidateClouds();
     setActiveCamId(presetId);
   };
 

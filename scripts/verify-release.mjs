@@ -5,6 +5,8 @@ const source = [
   /^(?:\.gitattributes|\.gitignore|LICENSE|README\.md|index\.html|package(?:-lock)?\.json|tsconfig\.json|vite\.config\.ts)$/,
   /^\.github\/workflows\/check\.yml$/,
   /^scripts\/verify-release\.mjs$/,
+  /^scripts\/(?:test-cloud-refresh|verify-cloud-runtime)\.mjs$/,
+  /^scripts\/cloud-selftest\/(?:index\.html|main\.ts|plugin\.ts)$/,
   /^assets\/(?:logo\.svg|(?:daylight|lightning|social-preview)\.jpg)$/,
   /^src\/(?:App\.tsx|main\.tsx|index\.css|engine\/[a-zA-Z]+\.ts)$/,
 ];
