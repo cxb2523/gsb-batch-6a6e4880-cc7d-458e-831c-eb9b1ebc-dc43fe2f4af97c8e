@@ -86,3 +86,49 @@ test("dispose() cascades to every loader", () => {
   resolver.dispose();
   expect(calls.toSorted()).toEqual(["A", "B"]);
 });
+
+test("dispose() is idempotent: each loader is released exactly once", () => {
+  const calls: string[] = [];
+  class Tracking extends WebGLTextureLoaderSyncHashCache<number> {
+    override dispose() {
+      calls.push("disposed");
+    }
+  }
+  const registry = new LoadersRegistry();
+  registry.add(Tracking);
+  const resolver = new LoaderResolver(mockGL(), registry);
+  resolver.dispose();
+  resolver.dispose();
+  expect(calls).toEqual(["disposed"]);
+});
+
+test("every loader is released even if one dispose throws", () => {
+  const calls: string[] = [];
+  class Throwing extends WebGLTextureLoaderSyncHashCache<number> {
+    override dispose() {
+      calls.push("throw");
+      throw new Error("boom");
+    }
+  }
+  class Fine extends WebGLTextureLoaderSyncHashCache<number> {
+    override dispose() {
+      calls.push("fine");
+    }
+  }
+  const registry = new LoadersRegistry();
+  registry.add(Throwing);
+  registry.add(Fine);
+  const resolver = new LoaderResolver(mockGL(), registry);
+  expect(() => resolver.dispose()).toThrow(/boom/);
+  expect(calls.toSorted()).toEqual(["fine", "throw"]);
+});
+
+test("after dispose, resolve() finds nothing and no loaders remain", () => {
+  const registry = new LoadersRegistry();
+  registry.add(NumberLoader);
+  const resolver = new LoaderResolver(mockGL(), registry);
+  expect(resolver.resolve(42)).toBeInstanceOf(NumberLoader);
+  resolver.dispose();
+  expect(resolver.loaders).toEqual([]);
+  expect(resolver.resolve(42)).toBeUndefined();
+});

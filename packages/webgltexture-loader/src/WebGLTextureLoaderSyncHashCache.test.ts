@@ -1,11 +1,19 @@
 import WebGLTextureLoaderSyncHashCache from "./WebGLTextureLoaderSyncHashCache.js";
 
-const mockGL = (deleted: WebGLTexture[] = []) =>
-  ({
+const mockGL = (deleted: WebGLTexture[] = []) => {
+  const created: WebGLTexture[] = [];
+  return {
+    created,
+    createTexture() {
+      const t = { id: created.length } as unknown as WebGLTexture;
+      created.push(t);
+      return t;
+    },
     deleteTexture: (t: WebGLTexture) => {
       deleted.push(t);
     },
-  }) as unknown as WebGLRenderingContext;
+  } as unknown as WebGLRenderingContext & { created: WebGLTexture[] };
+};
 
 class CountingLoader extends WebGLTextureLoaderSyncHashCache<number> {
   getNoCacheCalls = 0;
@@ -49,4 +57,42 @@ test("dispose deletes every cached texture", () => {
   const b = loader.get(2);
   loader.dispose();
   expect(deleted).toEqual([a.texture, b.texture]);
+});
+
+test("dispose clears the promise records as well as the texture cache", async () => {
+  const deleted: WebGLTexture[] = [];
+  const loader = new CountingLoader(mockGL(deleted));
+  const a = await loader.load(1);
+  const b = await loader.load(2);
+  expect(loader.promises.size).toBe(2);
+
+  loader.dispose();
+  expect(loader.promises.size).toBe(0);
+  expect(loader.results.size).toBe(0);
+  expect(deleted).toEqual([a.texture, b.texture]);
+});
+
+test("after dispose, get() and load() never create new textures", async () => {
+  const deleted: WebGLTexture[] = [];
+  const gl = mockGL(deleted);
+  const loader = new CountingLoader(gl);
+  const a = loader.get(1);
+  loader.dispose();
+  expect(deleted).toEqual([a.texture]);
+
+  expect(loader.get(1)).toBeUndefined();
+  await expect(loader.load(1)).rejects.toThrow(/dispose/);
+  // No new texture was produced: getNoCache never ran again after disposal.
+  expect(loader.getNoCacheCalls).toBe(1);
+  expect(loader.results.size).toBe(0);
+  expect(loader.promises.size).toBe(0);
+});
+
+test("dispose is idempotent: textures are deleted exactly once", () => {
+  const deleted: WebGLTexture[] = [];
+  const loader = new CountingLoader(mockGL(deleted));
+  const a = loader.get(1);
+  loader.dispose();
+  loader.dispose();
+  expect(deleted).toEqual([a.texture]);
 });
