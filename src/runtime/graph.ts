@@ -4,7 +4,7 @@
 
 import { toText } from "../util";
 import { ChartSpec, columnsOf } from "./chartSpec";
-import { Cell, SvgChartDeps, SvgResult, filtered, interact, start, text } from "./svgCharts";
+import { Cell, SELECTION_FADE, SvgChartDeps, SvgResult, filtered, interact, selectionOf, start, text } from "./svgCharts";
 import { createDiv, createEl, createSpan, createSvg } from "./dom";
 
 type Row = Record<string, unknown>;
@@ -322,8 +322,8 @@ export function renderGraph(container: HTMLElement, spec: ChartSpec, rows: Row[]
 	interact(frame.root, svg, cells, spec, deps);
 
 	// Base opacity: the selection (prism.shared[select]) stays visible, the rest fades.
-	const selected = typeof spec.select === "string" && spec.select && deps.selected !== undefined && deps.selected !== null ? toText(deps.selected) : null;
-	const base = (i: number) => (selected !== null && nodes[i].name !== selected ? "0.35" : null);
+	const selected = selectionOf(spec, deps.selected);
+	const base = (i: number) => (selected !== null && nodes[i].name !== selected ? SELECTION_FADE : null);
 	const setOpacity = (el: Element, v: string | null) => (v === null ? el.removeAttribute("opacity") : el.setAttribute("opacity", v));
 	const restore = () => {
 		marks.forEach((els, i) => els.forEach((el) => setOpacity(el, base(i))));

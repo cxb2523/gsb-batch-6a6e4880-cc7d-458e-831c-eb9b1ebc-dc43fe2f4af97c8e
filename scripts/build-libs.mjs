@@ -4,8 +4,9 @@
 import esbuild from "esbuild";
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 
-const root = path.dirname(path.dirname(new URL(import.meta.url).pathname));
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const out = path.join(root, "libs");
 fs.mkdirSync(out, { recursive: true });
 

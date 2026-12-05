@@ -397,7 +397,6 @@ function cell(svg: SVGSVGElement, x: number, y: number, lvl: number, label: stri
 export function interact(root: HTMLElement, svg: SVGSVGElement, cells: Cell[], spec: ChartSpec, deps: SvgChartDeps) {
 	const targets = new Map(cells.map((c) => [c, deps.locate(c.item.rows)]));
 	const selecting = typeof spec.select === "string" && !!spec.select;
-	const hasSelection = selecting && deps.selected !== undefined && deps.selected !== null;
 	const activate = (c: Cell) => {
 		if (selecting) deps.select(c.key);
 		else {
@@ -408,16 +407,14 @@ export function interact(root: HTMLElement, svg: SVGSVGElement, cells: Cell[], s
 	const active = cells.filter((c) => selecting || targets.get(c));
 	for (const c of active) {
 		c.el.classList.add("is-active");
-		if (hasSelection && toText(deps.selected) === toText(c.key)) c.el.classList.add("is-selected");
 		const target = targets.get(c);
 		if (target?.preview && !selecting) c.el.setAttribute("data-prism-note", target.path);
 		c.el.addEventListener("click", () => activate(c));
 	}
-	// Inline, so exports show the selection too.
-	if (hasSelection) {
-		const all = new Set<Element>([...Array.from(svg.querySelectorAll(".day, .region")), ...cells.map((c) => c.el)]);
-		for (const el of all) if (!el.classList.contains("is-selected")) el.setAttribute("opacity", "0.35");
-	}
+	// Land the current shared selection on the elements of this draw. The
+	// runtime redraws (and so calls this again) after a shared change, a theme
+	// switch or a data refresh; applySelection clears the previous state first.
+	applySelection(svg, cells, spec, deps.selected);
 	if (!active.length) return;
 	const status = root.appendChild(createDiv("prism-sr-only"));
 	status.setAttribute("role", "status");
@@ -437,4 +434,52 @@ export function interact(root: HTMLElement, svg: SVGSVGElement, cells: Cell[], s
 		e.preventDefault();
 	});
 	svg.addEventListener("blur", () => active[focus]?.el.classList.remove("is-focus"));
+}
+
+/** Opacity of the same-kind elements faded while a selection is active (graph labels use it too). */
+export const SELECTION_FADE = "0.35";
+
+/** The selected value of a spec with `select` as comparable text, or null while nothing is selected. */
+export function selectionOf(spec: ChartSpec, selected: unknown): string | null {
+	if (typeof spec.select !== "string" || !spec.select || selected === undefined || selected === null) return null;
+	return toText(selected);
+}
+
+/**
+ * Applies the shared selection (`prism.shared[spec.select]`) to the SVG of a
+ * calendar, map, sankey or graph chart: the cell, region or node whose key
+ * matches gets `is-selected` (the stylesheet draws its accent stroke), and
+ * every other element of the same kind gets the inline `opacity` fade. The
+ * values are set as attributes rather than stylesheet classes alone, so PNG/SVG
+ * exports and snapshots copy the selection too.
+ *
+ * Every (re)draw calls this on the freshly built elements: the runtime
+ * redraws these chart types when the shared value changes (in this block or a
+ * sibling block of the same note), when the theme switches and when the data
+ * refreshes. The previous application is cleared first, so calling this again
+ * on the same SVG – switching the selected item or clearing it – never stacks
+ * `is-selected` classes or leaves a stale fade. Only the selection's own fade
+ * value is removed; opacity a chart sets for another reason (a graph hover
+ * dim, a faded timeline row) is left untouched.
+ */
+export function applySelection(svg: SVGSVGElement, cells: Cell[], spec: ChartSpec, selected: unknown): void {
+	// The class selectors cover every drawn mark of the four SVG types even
+	// when a mark has no backing Cell (e.g. map regions without data); cells
+	// cover the clickable marks and are already part of those sets.
+	const targets = new Set<Element>([
+		...Array.from(svg.querySelectorAll(".day, .region, .node")),
+		...cells.map((c) => c.el),
+	]);
+	// Clear the selection painted by an earlier application (or an earlier draw
+	// that reused the document) before painting the current shared value.
+	for (const el of targets) {
+		el.classList.remove("is-selected");
+		if (el.getAttribute("opacity") === SELECTION_FADE) el.removeAttribute("opacity");
+	}
+	const key = selectionOf(spec, selected);
+	if (key === null) return;
+	const chosen = new Set<Element>();
+	for (const c of cells) if (toText(c.key) === key) chosen.add(c.el);
+	for (const el of chosen) el.classList.add("is-selected");
+	for (const el of targets) if (!chosen.has(el)) el.setAttribute("opacity", SELECTION_FADE);
 }

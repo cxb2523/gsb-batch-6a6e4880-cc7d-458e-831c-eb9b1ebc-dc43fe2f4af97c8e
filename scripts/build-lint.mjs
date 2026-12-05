@@ -3,8 +3,9 @@
 import esbuild from "esbuild";
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 
-const root = path.dirname(path.dirname(new URL(import.meta.url).pathname));
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 // src/libs.ts embeds the library sources, which the check does not need.
 const noLibs = {
 	name: "no-libs",
