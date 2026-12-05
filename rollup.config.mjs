@@ -309,6 +309,16 @@ const buildSettingsTypes = {
     plugins: [dts()]
 };
 
+// Test-only build of the stochastic renderer's pure switch -> invalidation contract, bundled the
+// same way the shipped entries are because the source is TypeScript and the node tests import
+// built output. Named test-only and not exported from any package entry, so it is not a public
+// api despite living under the published dist directory.
+const buildViewInvalidationTest = {
+    input: 'src/render/view-invalidation.ts',
+    output: { file: 'dist/test-only-view-invalidation.js', format: 'esm' },
+    plugins: [typescriptPlugin({ noEmit: true })]
+};
+
 export default [
     buildCss,
     buildPublic,
@@ -316,6 +326,7 @@ export default [
     buildViewer,
     buildGsafDecoder,
     buildSettings,
+    buildViewInvalidationTest,
     buildDistTypes,
     buildViewerTypes,
     buildGsafDecoderTypes,

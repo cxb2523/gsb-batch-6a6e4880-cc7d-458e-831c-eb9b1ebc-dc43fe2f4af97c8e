@@ -97,6 +97,8 @@ import type { WarpMap } from './shaders/warp';
 import type { DispatchGroup, SplatSource, SplatSourceKind } from './splat-source';
 import { DirectSplatSource } from './splat-source-direct';
 import { WorkBufferSplatSource } from './splat-source-workbuffer';
+import { anyInvalidation, invalidationsBetween } from './view-invalidation';
+import type { SwitchState, ViewInvalidations } from './view-invalidation';
 import { measureXrRateMaps, variableRate } from './xr-rate-map';
 import type { GpuDevice, XrSubImage } from './xr-rate-map';
 
@@ -766,10 +768,45 @@ class SplatView {
         return bytes;
     }
 
-    // the targets only, not the textures they share
+    // the targets only, not the textures they share. Idempotent: a resize and a coverage switch
+    // can both ask for their release before the next folded frame rebuilds them
     releaseTaaSetTargets() {
         for (const target of this.taaSetTargets) target.destroy();
         this.taaSetTargets.length = 0;
+    }
+
+    // Drop the whole frame-resource bundle a switch (coverage, taaHistory, stereo, warp or cull)
+    // made stale: the folded pixel-set targets, the specialised projector computes, the cache and
+    // its ordered list and the occlusion grid, so the next frame's prepare/ensure passes build them
+    // for the new switches. The history colour textures that keep their format stay; a format
+    // change re-formats them through setTaaHalf on the next frame
+    invalidateFrameResources(value: ViewInvalidations) {
+        if (!anyInvalidation(value)) return;
+        if (value.taaSetTargets) this.releaseTaaSetTargets();
+        if (value.projectors) this.destroyProjectorComputes();
+        if (value.cache) {
+            this.cacheBuffer?.destroy();
+            this.cacheBuffer = null;
+            this.cacheSlots = 0;
+            this.cacheStereo = false;
+            this.orderedBuffer?.destroy();
+            this.orderedBuffer = null;
+            this.orderedCapacity = 0;
+            // the node visibility words are sized to the resident set, not the switches; the next
+            // cullNodes refills them
+        }
+        if (value.occlusion) {
+            this.occGrid.destroy();
+            this.occGrid = new StorageBuffer(this.device, 8, BUFFERUSAGE_COPY_DST);
+            this.occBlocks = { x1: 0, y1: 0, x2: 0, y2: 0 };
+        }
+        // neither the old grid nor the old on-screen frame describes the new switches
+        this.prevValid = false;
+        this.taaHistoryValid = false;
+        this.restFrames = 0;
+        // any binding the passes still hold points at a destroyed buffer; the next frame records
+        // fresh ones before the bind pass applies them
+        this.bindings.length = 0;
     }
 
     destroyProjectorComputes() {
@@ -777,7 +814,13 @@ class SplatView {
         this.projectorComputes.clear();
     }
 
+    // set once destroy() has run, so a second destroy (detach() followed by the renderer's own
+    // teardown) releases nothing twice
+    private destroyed = false;
+
     destroy() {
+        if (this.destroyed) return;
+        this.destroyed = true;
         this.destroyProjectorComputes();
         for (const compute of [this.args, this.orderScan, this.orderScatter, this.orderScatterSets, this.setArgs])
             compute.destroy();
@@ -839,6 +882,15 @@ class StochasticSplatRenderer {
 
     // whether this frame draws one view per eye of an XR session
     private stereo = false;
+
+    // the resource-affecting switches the resident views were last built for. Null until the
+    // first applyVariant, so construction invalidates nothing; setVariant compares against it
+    // and drops every view's stale frame resources before the next frame
+    private switchState: SwitchState | null = null;
+
+    // the pending invalidations of the last switch, applied to the views the next frame owns
+    // (a stereo session's eyes are created after the switch): null once the views are in step
+    private pendingInvalidations: ViewInvalidations | null = null;
 
     // variant stereo:shared: both eyes' warp tables, the first eye's then the second's, for the
     // projector that serves both (and what it holds); whether the raster is built to read the
@@ -1421,6 +1473,9 @@ class StochasticSplatRenderer {
 
         this.bindPass = new SplatBindPass(device, () => this.bindView());
 
+        // record the switches the constructed views start from without invalidating their empty
+        // resources; later setVariant/setMode calls diff against this baseline
+        this.switchState = this.currentSwitchState();
         this.applyVariant();
 
         this.provider = new EngineResidentSetProvider(app, camera, worldLayer);
@@ -1465,10 +1520,46 @@ class StochasticSplatRenderer {
         this.variantText = text;
         const stereo = this.stereo ? STEREO_VARIANT : '';
         Object.assign(this.variant, parseVariant(`${this.modeVariant},${stereo},${text}`));
+        this.applyVariant();
+    }
+
+    // the switches whose resources a view keeps between frames, in the frame they will take
+    private currentSwitchState(): SwitchState {
+        return {
+            coverage: this.variant.coverage,
+            taaHistory: this.variant.taaHistory,
+            stereo: this.variant.stereo,
+            // a number m and the auto/off words are different warp paths
+            warp: String(this.variant.warp),
+            cull: this.variant.cull,
+            stereoActive: this.stereo
+        };
+    }
+
+    // The switch -> view resource invalidation: whatever the new switches describe differently
+    // from the frames the resident views hold is dropped now, so no frame mixes an old texture,
+    // cache or buffer with new parameters, and the old gpu memory is released rather than left
+    // behind the reallocation. Invalidation a frame's new eyes do not exist yet for is held until
+    // they do
+    private invalidateForSwitches() {
+        const state = this.currentSwitchState();
+        const invalidations = invalidationsBetween(this.switchState, state);
+        this.switchState = state;
+        if (!anyInvalidation(invalidations)) {
+            this.pendingInvalidations = null;
+            return;
+        }
         // the cull decides afresh under new switches
         this.cullActive = true;
         this.cullSuspendedFrames = 0;
-        this.applyVariant();
+        for (const view of this.views) view.invalidateFrameResources(invalidations);
+        this.pendingInvalidations = invalidations;
+        // the shared stereo warp table is keyed by the views' warp paths
+        this.stereoWarp?.destroy();
+        this.stereoWarp = null;
+        this.stereoWarpKey = '';
+        // the raster's SSE_STEREO specialisation follows the views' on the next frame
+        this.stereoDefined = false;
     }
 
     /**
@@ -1484,8 +1575,14 @@ class StochasticSplatRenderer {
         this.frameIndex = 0;
     }
 
-    /** Re-read {@link variant} after a field changed. */
+    /**
+     * Re-read {@link variant} after a field changed. Every switch path ends here — setVariant,
+     * setMode, a stereo session's re-application and the debug panel's direct field edits — so the
+     * switch -> resource invalidation runs here and a changed field can never reach a frame with
+     * the views still holding the old switches' textures and buffers.
+     */
     applyVariant() {
+        this.invalidateForSwitches();
         // a switch changes what the frames hold; an old history would leak into the new ones
         this.resetHistory();
         const splatCoverage = this.variant.coverage !== 'pixel';
@@ -1545,6 +1642,18 @@ class StochasticSplatRenderer {
         // does for a session's eyes. The passes and materials take them from each frame's bindings
         for (const view of this.views) view.destroy();
         this.views = [new SplatView(this.device, this.viewShaders, '')];
+        // the fresh view holds no frame for any switch: keep the invalidation bookkeeping in step,
+        // and drop the session- and stereo-only state the next frame rebuilds
+        this.switchState = null;
+        this.pendingInvalidations = null;
+        this.stereo = false;
+        this.stereoDefined = false;
+        this.warpDefined = false;
+        this.stereoWarp?.destroy();
+        this.stereoWarp = null;
+        this.stereoWarpKey = '';
+        this.rateMaps = null;
+        this.rateMapState = 'idle';
         this.worldLayer.removeMeshInstances([this.composeInstance]);
         // the source first: the engine's renderer draws from the work buffer it may have patched
         this.source.suspend();
@@ -1627,9 +1736,15 @@ class StochasticSplatRenderer {
         }
         const count = eyes ? eyes.length : 1;
         while (this.views.length < count) {
-            this.views.push(new SplatView(device, this.viewShaders, `-eye${this.views.length}`));
+            const view = new SplatView(device, this.viewShaders, `-eye${this.views.length}`);
+            // an eye born after the switch starts empty, but still takes its pending invalidation
+            // flags (prevValid, bindings) rather than inheriting any assumption of valid frames
+            if (this.pendingInvalidations) view.invalidateFrameResources(this.pendingInvalidations);
+            this.views.push(view);
         }
         while (this.views.length > count) this.views.pop()!.destroy();
+        // every resident view now reflects the switch: the pending invalidation is consumed
+        this.pendingInvalidations = null;
         // the eyes' matrices are refreshed at render time, after this hook
         if (eyes) (cam as Camera & { updateViewTransforms(): void }).updateViewTransforms();
         this.followModel(set);
@@ -2352,7 +2467,9 @@ class StochasticSplatRenderer {
     // stereo projection appends the second eye's three words per slot after the entries, kept
     // until the cache next grows without one
     private ensureCache(view: SplatView, splats: number, stereo = false) {
-        if (splats <= view.cacheSlots && (view.cacheStereo || !stereo)) return;
+        // a switch can have dropped the buffers while leaving the slot count: the capacity alone
+        // does not mean a cache exists
+        if (view.cacheBuffer && splats <= view.cacheSlots && (view.cacheStereo || !stereo)) return;
         view.cacheBuffer?.destroy();
         view.orderedBuffer?.destroy();
         view.cacheSlots = this.cacheSlotsFor(view, splats);
@@ -2581,6 +2698,8 @@ class StochasticSplatRenderer {
     }
 
     destroy() {
+        // idempotent: a viewer teardown racing an XR detach must not release the passes twice
+        if (this.destroyed) return;
         this.destroyed = true;
         this.unsubscribe();
         this.app.off('frameend', this.onFrameEnd);
