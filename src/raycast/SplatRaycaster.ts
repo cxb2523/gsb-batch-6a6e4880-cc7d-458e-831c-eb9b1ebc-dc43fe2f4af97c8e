@@ -1,3 +1,5 @@
+import { originalSplatIndex } from '../core/indexMapping';
+
 export interface Ray {
   origin: Float32Array;    // vec3 [x, y, z]
   direction: Float32Array; // vec3 [x, y, z]
@@ -8,6 +10,14 @@ export interface RaycastHit {
   distance: number;
   position: Float32Array;
 }
+
+/**
+ * Optional sort permutation: `sortedIndices[orderedPosition] = originalSplatIndex`.
+ * When supplied, `splatPositions` is expected in sorted traversal order and
+ * every reported `splatIndex` is restored to the original pre-sort index.
+ * When omitted, traversal positions are returned directly (legacy behavior).
+ */
+export type SplatIndexMapping = ArrayLike<number>;
 
 export class SplatRaycaster {
   constructor(private device?: any, private bvhBuffer?: any) {}
@@ -52,13 +62,27 @@ export class SplatRaycaster {
     return tmin >= 0 ? tmin : (tmax >= 0 ? tmax : null);
   }
 
-  public async intersectRay(ray: Ray, splatPositions?: Float32Array): Promise<RaycastHit | null> {
+  /**
+   * Intersects a ray against every splat bounding volume.
+   *
+   * `splatPositions` are the splat centers as consecutive `[x, y, z]`
+   * triples in the order the caller wants traversed. With a BVH build this is
+   * the Morton-sorted order; pass the build's sorted-index permutation as
+   * `sortedIndices` so the reported `splatIndex` is the original (pre-sort)
+   * index. Without a mapping the traversal position itself is returned, which
+   * preserves the original positional behavior.
+   */
+  public async intersectRay(
+    ray: Ray,
+    splatPositions?: Float32Array,
+    sortedIndices?: SplatIndexMapping
+  ): Promise<RaycastHit | null> {
     if (!splatPositions || splatPositions.length === 0) {
       return null;
     }
 
     let closestDist = Infinity;
-    let hitIndex = -1;
+    let hitPosition = -1;
     const numSplats = splatPositions.length / 3;
 
     for (let i = 0; i < numSplats; i++) {
@@ -75,11 +99,15 @@ export class SplatRaycaster {
 
       if (dist !== null && dist < closestDist) {
         closestDist = dist;
-        hitIndex = i;
+        // Restore the original splat index through the sort permutation;
+        // without a mapping this is just the traversal position `i`.
+        hitPosition = i;
       }
     }
 
-    if (hitIndex === -1) return null;
+    if (hitPosition === -1) return null;
+
+    const hitIndex = originalSplatIndex(sortedIndices, hitPosition);
 
     const hitPos = new Float32Array([
       ray.origin[0] + ray.direction[0] * closestDist,

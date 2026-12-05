@@ -78,30 +78,62 @@ A final compute shader dispatches $N-1$ threads (one for each internal node of t
 
 ### `BVHBuilder.build(splats)`
 Builds the Linear Bounding Volume Hierarchy from a GPU buffer of splat centers.
+The result is a `BVHBuildResult` that carries **both** the tree buffer and the
+sorted-index permutation produced by the sort network:
+
 ```typescript
-const bvhTreeBuffer = await builder.build({
+const result = await builder.build({
   centerBuffer: splatCentersBuffer,
   count: numSplats,
   boundsBuffer: sceneBoundsBuffer
 });
+
+// result.treeBuffer          -> GPUBuffer of BVH nodes ((numSplats - 1) * 32 bytes)
+// result.sortedIndicesBuffer -> GPUBuffer: sortedIndices[orderedPosition] = originalSplatIndex
+// result.numSplats           -> number of splats
+const { treeBuffer, sortedIndicesBuffer, numSplats } = result;
 ```
 
-### `BVHBuilder.query(ray)`
-Performs a fast GPU-accelerated ray intersection against the BVH.
+The sort ping-pongs between two buffer pairs on every bitonic step; after the
+final pass the *current input* buffers hold the ordered Morton codes **and**
+the lockstep-swapped indices. The builder waits for GPU completion, destroys
+every scratch buffer (both Morton pairs, the non-final index pair and the
+uniforms), and leaves `treeBuffer` and `sortedIndicesBuffer` alive for the
+caller.
+
+To query on the CPU with the exact mapping, read the permutation back into a
+`Uint32Array` (or construct it locally in tests):
+
 ```typescript
-const hit = await builder.query({
-  origin: Float32Array.from([0, 0, 0]),
-  direction: Float32Array.from([0, 0, -1])
-});
+const sortedIndices = await readIndexBuffer(sortedIndicesBuffer, numSplats);
+// sortedIndices[orderedPosition] === original splat index
 ```
 
-### `BVHBuilder.frustumCull(camera)`
-Traverses the BVH to return a tight list of visible splats.
+### `BVHBuilder.query(ray, splatPositions?, sortedIndices?)`
+Performs ray intersection against the splat bounding volumes. When
+`sortedIndices` (a `Uint32Array`/`ArrayLike<number>` permutation, a
+`BVHBuildResult`, or the returned index `GPUBuffer`) is supplied,
+`splatPositions` are traversed in sorted order and the reported
+`hit.splatIndex` is mapped back to the **original** splat index. Omit the
+mapping to keep the legacy positional behavior.
+```typescript
+const hit = await builder.query(
+  { origin: Float32Array.from([0, 0, 0]), direction: Float32Array.from([0, 0, -1]) },
+  sortedPositions,     // Float32Array of [x,y,z] triples in sorted traversal order
+  sortedIndices        // Uint32Array: orderedPosition -> originalSplatIndex
+);
+// hit.splatIndex is the original (pre-sort) splat index
+```
+
+### `BVHBuilder.frustumCull(camera, splatPositions?, sortedIndices?)`
+Traverses the splats in the supplied order and returns the visible splat
+indices. With a mapping the returned `Uint32Array` contains **original** splat
+indices; without one it returns traversal positions (legacy behavior).
 ```typescript
 const visibleSplats = await builder.frustumCull({
   projectionMatrix: camera.projectionMatrix,
   viewMatrix: camera.viewMatrix
-});
+}, sortedPositions, sortedIndices);
 ```
 
 
@@ -111,29 +143,48 @@ const visibleSplats = await builder.frustumCull({
 
 ```typescript
 import * as THREE from 'three';
-import { BVHBuilder, SplatRaycaster } from 'splat-bvh-core';
+import { BVHBuilder, SplatRaycaster, readIndexBuffer } from 'splat-bvh-core';
 
-// 1. Build the tree on the GPU
+// 1. Build the tree on the GPU. The result carries the tree buffer AND the
+//    sorted-index permutation that maps sorted positions back to original ids.
 const builder = new BVHBuilder(device);
-const bvhBuffer = await builder.build({
+const buildResult = await builder.build({
   centerBuffer: mySplatCenters,
   count: 5_000_000,
   boundsBuffer: mySceneBounds
 });
 
-// 2. Setup Raycaster
-const raycaster = new SplatRaycaster(device, bvhBuffer);
+// 2. Setup Raycaster and bring the permutation to the CPU traversal.
+const raycaster = new SplatRaycaster(device, buildResult.treeBuffer);
+const sortedIndices = await readIndexBuffer(
+  buildResult.sortedIndicesBuffer,
+  buildResult.numSplats
+);
+const sortedPositions = /* centers reordered into Morton/sorted order */;
 const threeRaycaster = new THREE.Raycaster();
 
 // 3. Hook into standard Three.js events
 window.addEventListener('click', async (event) => {
-  const hit = await raycaster.intersectRay({
-    origin: new Float32Array(threeRaycaster.ray.origin.toArray()),
-    direction: new Float32Array(threeRaycaster.ray.direction.toArray())
-  });
-  if (hit) console.log('Hit splat:', hit.splatIndex);
+  const pointer = new THREE.Vector2();
+  pointer.x = (event.clientX / window.innerWidth) * 2 - 1;
+  pointer.y = -(event.clientY / window.innerHeight) * 2 - 1;
+  threeRaycaster.setFromCamera(pointer, camera);
+
+  const hit = await raycaster.intersectRay(
+    {
+      origin: new Float32Array(threeRaycaster.ray.origin.toArray()),
+      direction: new Float32Array(threeRaycaster.ray.direction.toArray())
+    },
+    sortedPositions,
+    sortedIndices // orderedPosition -> original splat index
+  );
+  if (hit) console.log('Hit original splat:', hit.splatIndex);
 });
 ```
+
+`readIndexBuffer` copies the returned index `GPUBuffer` through a `MAP_READ`
+staging buffer; the same mapping can be passed directly to
+`builder.query` / `builder.frustumCull`, which resolve GPU buffers themselves.
 
 ## Core Workflow
 
@@ -153,10 +204,11 @@ const numSplats = 5_000_000;
 const builder = new BVHBuilder(device, { debug: true });
 
 // Triggers the Morton -> Sort -> Build pipeline.
-// Returns a GPUBuffer containing the structured binary tree.
-const bvhTreeBuffer = await builder.buildHierarchy(
-  splatCentersBuffer, 
-  numSplats, 
+// Returns { treeBuffer, sortedIndicesBuffer, numSplats }: the tree plus the
+// sort permutation mapping sorted positions back to original splat indices.
+const { treeBuffer, sortedIndicesBuffer } = await builder.buildHierarchy(
+  splatCentersBuffer,
+  numSplats,
   sceneBoundsBuffer
 );
 ```
@@ -164,20 +216,29 @@ const bvhTreeBuffer = await builder.buildHierarchy(
 ### 3. Interactive Raycasting
 
 ```typescript
-import { SplatRaycaster } from 'splat-bvh-core';
+import { SplatRaycaster, readIndexBuffer } from 'splat-bvh-core';
 
-const raycaster = new SplatRaycaster(device, bvhTreeBuffer);
+const raycaster = new SplatRaycaster(device, treeBuffer);
+const sortedIndices = await readIndexBuffer(sortedIndicesBuffer, numSplats);
 
-// Convert mouse click to 3D ray
-const hit = await raycaster.intersectRay({
-  origin: Float32Array.from([0, 0, 0]),
-  direction: Float32Array.from([0, 0, -1])
-});
+// Convert mouse click to 3D ray; splatPositions are in sorted traversal order.
+const hit = await raycaster.intersectRay(
+  {
+    origin: Float32Array.from([0, 0, 0]),
+    direction: Float32Array.from([0, 0, -1])
+  },
+  sortedPositions,
+  sortedIndices
+);
 
 if (hit) {
-  console.log(`Hit splat #${hit.splatIndex} at distance ${hit.distance}`);
+  console.log(`Hit original splat #${hit.splatIndex} at distance ${hit.distance}`);
 }
 ```
+
+Passing no mapping to `intersectRay` (or to `builder.query` /
+`builder.frustumCull`) keeps the legacy behavior of reporting traversal
+positions as splat indices.
 
 ---
 
