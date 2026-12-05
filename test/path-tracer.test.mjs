@@ -14,7 +14,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SCENES, SceneBuilder, intersectScene, cameraBasis, PathTracer, wgslModules } from '../js/examples/path-tracer.js';
 import { structLayout, decodeStruct } from './helpers/wgsl-layout.mjs';
-import { mockDevice } from './helpers/mock-gpu.mjs';
+import { mockDevice, installGPUGlobals } from './helpers/mock-gpu.mjs';
+import { simDevice, displayDraw, sampleValue } from './helpers/path-tracer-gpu-sim.mjs';
 import { furnaceRadiance, whiteFurnaceRadiance } from '../js/refs/path-tracer.js';
 
 const traceCode = wgslModules().find(m => m.name === 'trace').code;
@@ -265,7 +266,25 @@ test('Prim / Params / Display struct sizes match the JS constants', (t) => {
     assert.deepEqual(PRIM.offsets, { geo0: 0, geo1: 16, geo2: 32, albedo: 48, emission: 64, kind: 80 });
     assert.equal(PARAMS.size, 160);
     assert.equal(PARAMS.offsets.seed, 144);
-    assert.equal(DISPLAY.size, 24);
+    assert.equal(PARAMS.offsets.stride, 148);
+    assert.equal(DISPLAY.size, 32);
+    assert.equal(DISPLAY.offsets.stride, 24);
+});
+
+test('compute and display shaders index the accumulator with the same fixed stride', (t) => {
+    // Both shaders must use the uniform stride (ACCUM_WIDTH), never the current render width:
+    // a resolution switch changes the dispatch size but not where a pixel lives in the buffer.
+    assert.match(traceCode, /gid\.y \* params\.stride \+ gid\.x/);
+    assert.match(displayCode, /pixel\.y \* display\.stride \+ pixel\.x/);
+    assert.doesNotMatch(traceCode, /gid\.y \* params\.size\.x/);
+    assert.doesNotMatch(displayCode, /pixel\.y \* display\.renderSize\.x/);
+    // Every pixel the display can read at any scale is inside the accumulator
+    const maxIndex = (w, h) => (h - 1) * 800 + (w - 1);
+    for (const s of [1, 0.75, 0.5]) {
+        const w = Math.round(800 * s), h = Math.round(600 * s);
+        assert.ok(maxIndex(w, h) < 800 * 600, `${w} × ${h}: index within the buffer`);
+    }
+    t.diagnostic('compute: gid.y * params.stride + gid.x · display: pixel.y * display.stride + pixel.x');
 });
 
 test('SceneBuilder packs primitives byte-for-byte like the WGSL Prim struct, lights first', (t) => {
@@ -394,7 +413,7 @@ function tracerWithMock() {
     pt.params = new ArrayBuffer(160);
     pt.paramsF32 = new Float32Array(pt.params);
     pt.paramsU32 = new Uint32Array(pt.params);
-    pt.displayData = new ArrayBuffer(24);
+    pt.displayData = new ArrayBuffer(32);
     pt.displayF32 = new Float32Array(pt.displayData);
     pt.displayU32 = new Uint32Array(pt.displayData);
     return { pt, device };
@@ -427,6 +446,7 @@ test('writeParams bytes decode correctly through the WGSL Params struct', (t) =>
     assert.equal(p.envType, 1);
     assert.equal(p.useNEE, 1);
     assert.equal(p.seed, 0xdeadbeef);
+    assert.equal(p.stride, 800, 'fixed accumulator row stride, independent of renderWidth');
     assert.deepEqual(p.camPos, [...eye, Math.tan(pt.camera.fov * Math.PI / 360)].map(f));
     assert.deepEqual(p.camForward, [...forward, pt.camera.aperture].map(f));
     assert.deepEqual(p.camRight, [...right, pt.camera.focus].map(f));
@@ -445,7 +465,263 @@ test('writeDisplay bytes decode correctly through the WGSL Display struct', () =
     pt.exposureEV = -1.5;
     pt.writeDisplay();
     const d = decodeStruct(device.lastWrite(pt.displayBuffer).bytes, DISPLAY);
-    assert.deepEqual(d, { renderSize: [400, 300], canvasSize: [800, 600], toneMap: 1, exposure: Math.fround(2 ** -1.5) });
+    assert.deepEqual(d, {
+        renderSize: [400, 300], canvasSize: [800, 600], toneMap: 1,
+        exposure: Math.fround(2 ** -1.5), stride: 800,
+    });
+});
+
+// ---------------------------------------------------------------- resolution-switch rebuild
+// A canvas stand-in and a controllable animation loop, so the paused path's one-shot render is
+// observable without a browser: tick() runs the next scheduled frame callback.
+function installRaf() {
+    globalThis.requestAnimationFrame ??= (cb) => { queueMicrotask(cb); return 1; };
+    globalThis.cancelAnimationFrame ??= () => {};
+    const queued = [];
+    globalThis.requestAnimationFrame = (cb) => { queued.push(cb); return queued.length; };
+    return {
+        get length() { return queued.length; },
+        tick() { const cb = queued.shift(); assert.ok(cb, 'a render was scheduled'); cb(); },
+        restore() { globalThis.requestAnimationFrame = (cb) => { queueMicrotask(cb); return 1; }; },
+    };
+}
+
+// Runs the shipped frame()/setResolution()/readImage() against test/helpers/path-tracer-gpu-sim.mjs:
+// plain byte-array buffers, submissions executed in order, and the two WGSL modules' index math
+// (fixed stride, per-pixel write, sum / w display) translated line for line. Radiance is synthetic;
+// what is checked is the resolution-switch contract, not the light transport (see the replica tests).
+function simTracer(opts = {}) {
+    installGPUGlobals();
+    globalThis.requestAnimationFrame ??= (cb) => { queueMicrotask(cb); return 1; };
+    globalThis.cancelAnimationFrame ??= () => {};
+    const device = simDevice();
+    const pt = new PathTracer(device, null);
+    // A canvas stand-in: writeDisplay reads its size, encodeDisplay draws into its current texture.
+    // No real presentation happens; displayDraw() replays the fragment shader on the accumulator.
+    pt.canvas = { width: 800, height: 600 };
+    pt.context = { getCurrentTexture: () => ({ createView: () => ({ label: 'view' }) }) };
+    Object.assign(pt, {
+        scene: SCENES.cornell.build(), env: SCENES.cornell.env,
+        camera: { ...SCENES.cornell.camera, target: SCENES.cornell.camera.target.slice() },
+        maxBounces: SCENES.cornell.bounces, targetIndex: 6,   // 4096 spp: never converged during a test
+        seedValue: 1234, ...opts,
+    });
+    device.queue.writeBuffer(pt.primBuffer, 0, pt.scene.data);
+    return { pt, device };
+}
+
+// The mean display colour of a canvas-sized frame drawn by fs_main (sum / w per pixel).
+function displayedFrame(pt) {
+    return displayDraw(pt.device, pt.displayBindGroup);
+}
+
+test('fixed stride: the display reads exactly the pixels the dispatch wrote, at every scale', (t) => {
+    for (const scale of [0, 1, 2]) {
+        const { pt, device } = simTracer();
+        const raf = installRaf();
+        pt.setResolution(scale);
+        raf.tick();                     // the one sample of the paused switch
+        raf.restore();
+        const w = pt.renderWidth, h = pt.renderHeight;
+        const written = new Set();
+        const sum = new Float32Array(pt.accumBuffer.data);
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                const idx = y * 800 + x;
+                assert.equal(sum[4 * idx + 3], 1, `pixel (${x}, ${y}) written once`);
+                written.add(idx);
+            }
+        }
+        assert.equal(written.size, w * h);
+        // Nothing outside the rectangle of this resolution holds a sample
+        for (let y = 0; y < 600; y++) {
+            for (let x = 0; x < 800; x++) {
+                if (x < w && y < h) continue;
+                assert.equal(sum[4 * (y * 800 + x) + 3], 0, `(${x}, ${y}) must stay empty`);
+            }
+        }
+        // fs_main samples only pixels that were written
+        const frame = displayedFrame(pt);
+        let checked = 0;
+        for (let fy = 0; fy < 600; fy += 7) {
+            for (let fx = 0; fx < 800; fx += 7) {
+                const px = Math.min(Math.floor((fx + 0.5) * w / 800), w - 1);
+                const py = Math.min(Math.floor((fy + 0.5) * h / 600), h - 1);
+                assert.ok(written.has(py * 800 + px), `fragment (${fx}, ${fy}) reads a written pixel`);
+                const o = 4 * (fy * 800 + fx);
+                assert.ok(frame[o] > 0 && frame[o + 1] > 0 && frame[o + 2] > 0, 'non-empty colour');
+                checked++;
+            }
+        }
+        t.diagnostic(`${w} × ${h}: ${written.size.toLocaleString()} pixels, ${checked} display samples`);
+    }
+});
+
+test('paused resolution switch: exactly one new sample, old-resolution samples wiped', (t) => {
+    const { pt } = simTracer();
+    const raf = installRaf();
+    // Accumulate a few 100% samples, then switch to 50%
+    pt.setResolution(0);
+    raf.tick();
+    for (let i = 0; i < 3; i++) pt.frame();
+    assert.equal(pt.sampleCount, 4);
+    const oldRun = new Float32Array(pt.accumBuffer.data);
+    assert.ok(oldRun.some(v => v !== 0), 'sanity: the old run did accumulate');
+
+    pt.setResolution(2);
+    assert.deepEqual([pt.renderWidth, pt.renderHeight], [400, 300]);
+    assert.equal(pt.sampleCount, 0, 'sample counter restarts at 0');
+    assert.equal(pt.accumTime, 0, 'accumulation clock restarts');
+    assert.equal(pt.fps, 0);
+    assert.equal(pt.raysLastFrame, 0, 'ray statistics restart');
+    assert.equal(raf.length, 1, 'one pending render');
+    pt.setResolution(2);     // selecting the same option again coalesces into that same pending render
+    assert.equal(raf.length, 1, 'still one pending render');
+    raf.tick();
+    raf.restore();
+    assert.equal(pt.sampleCount, 1, 'exactly one sample drawn while paused');
+
+    // Every pixel holds exactly the new run's one sample (inside the 400 × 300 rect), zero elsewhere
+    const sum = new Float32Array(pt.accumBuffer.data);
+    let stale = 0;
+    for (let y = 0; y < 600; y++) {
+        for (let x = 0; x < 800; x++) {
+            const w = sum[4 * (y * 800 + x) + 3];
+            if ((x < 400 && y < 300) ? w !== 1 : w !== 0) stale++;
+        }
+    }
+    assert.equal(stale, 0, 'no sample of the old 800 × 600 run survives');
+    // The displayed colour at a 50%-mapped canvas pixel is exactly the new run's sample 0 there
+    const frame = displayedFrame(pt);
+    const c0 = sampleValue(63, 47, 0);
+    const o = 4 * (94 * 800 + 126);   // canvas (126, 94) -> render (63, 47) at 50% nearest-pixel
+    assert.ok(Math.abs(frame[o] - c0[0]) < 1e-6, `R ${frame[o]} vs ${c0[0]}`);
+    assert.ok(Math.abs(frame[o + 1] - c0[1]) < 1e-6, `G ${frame[o + 1]} vs ${c0[1]}`);
+    t.diagnostic('800 × 600 (4 spp) → 400 × 300: sampleCount 4 → 1, 0 stale weights, first frame = new sample');
+});
+
+test('old-resolution frames still queued at the switch cannot leak into the new image', (t) => {
+    const { pt, device } = simTracer();
+    const raf = installRaf();
+    pt.setResolution(0);
+    raf.tick();                  // sample 0, 800 × 600
+    device.holder.hold();        // submits from here on stay "in flight" until flush()
+    pt.frame();                  // 800 × 600, sampleCount 1
+    pt.frame();                  // 800 × 600, sampleCount 2
+    pt.setResolution(2);         // the wipe + the new sample 0 are queued after the two above
+    raf.tick();
+    device.holder.flush();       // the GPU executes the queued submits in submission order
+    assert.equal(pt.sampleCount, 1);
+    const sum = new Float32Array(pt.accumBuffer.data);
+    let wrong = 0;
+    for (let y = 0; y < 600; y++) {
+        for (let x = 0; x < 800; x++) {
+            const w = sum[4 * (y * 800 + x) + 3];
+            if ((x < 400 && y < 300) ? w !== 1 : w !== 0) wrong++;
+        }
+    }
+    assert.equal(wrong, 0, 'clear runs after the old frames, sample 0 after the clear');
+    t.diagnostic('two old 800 × 600 frames queued before the switch: 0 stale weights, 1 fresh sample');
+});
+
+test('rapid back-to-back switches stay in range and show one fresh sample per switch', (t) => {
+    const { pt } = simTracer();
+    const sizes = [[800, 600], [600, 450], [400, 300]];
+    const raf = installRaf();
+    for (let round = 0; round < 6; round++) {
+        const scale = round % 3;
+        pt.setResolution(scale);                        // coalesces into the same pending callback
+        assert.deepEqual([pt.renderWidth, pt.renderHeight], sizes[scale]);
+        assert.equal(raf.length, 1, 'one pending render per switch');
+        raf.tick();
+        const [w, h] = sizes[scale];
+        const sum = new Float32Array(pt.accumBuffer.data);
+        let wrong = 0;
+        for (let y = 0; y < 600; y++) {
+            for (let x = 0; x < 800; x++) {
+                const weight = sum[4 * (y * 800 + x) + 3];
+                if ((x < w && y < h) ? weight !== 1 : weight !== 0) wrong++;
+            }
+        }
+        assert.equal(wrong, 0, `round ${round} (${w} × ${h}): exactly one sample in range, nothing outside`);
+        displayedFrame(pt);                             // fs_main never throws (no out-of-range read)
+        assert.equal(pt.sampleCount, 1, 'one sample after each switch');
+    }
+    raf.restore();
+    t.diagnostic('6 switches across 100% / 75% / 50%: one sample per switch, no out-of-range reads');
+});
+
+test('running-mode resolution switch restarts the accumulation clock and FPS window', (t) => {
+    const { pt } = simTracer();
+    const raf = installRaf();
+    const originalNow = performance.now;
+    let now = 1000;
+    performance.now = () => now;
+    try {
+        pt.setResolution(0);                          // clock starts at 1000
+        raf.tick();                                   // its one paused sample
+        pt.running = true;
+        pt.framesSinceSample = 0;
+        pt.lastSampleTime = now;
+        for (let i = 0; i < 3; i++) { now += 16.6; pt.frame(); pt.framesSinceSample++; }
+        now += 600;
+        pt.fps = pt.framesSinceSample * 1000 / 600;   // as animate() computes it every 500 ms
+        assert.ok(pt.accumTime > 0);
+        assert.ok(pt.fps > 0);
+
+        // A running switch: frame() keeps its submits, and a running frame is never coalesced
+        pt.setResolution(2);
+        assert.equal(raf.length, 0, 'no paused render was scheduled while running');
+        assert.equal(pt.sampleCount, 0);
+        assert.equal(pt.accumTime, 0);
+        assert.equal(pt.fps, 0);
+        assert.equal(pt.framesSinceSample, 0, 'the FPS window starts over');
+
+        // The clock restarts from the switch, not from the first sample of the old run
+        now += 50;
+        pt.frame();
+        assert.ok(Math.abs(pt.accumTime - 50) < 1e-6, `accumTime ${pt.accumTime}`);
+        for (let i = 0; i < 5; i++) { now += 20; pt.frame(); pt.framesSinceSample++; }
+        assert.ok(Math.abs(pt.accumTime - 150) < 1e-6, 'the clock keeps counting within the new run');
+        now += 700;
+        assert.ok(Math.abs(pt.framesSinceSample * 1000 / 700 - 7.14) < 0.1, 'the FPS window counts the new run only');
+    } finally {
+        performance.now = originalNow;
+        pt.running = false;
+    }
+    t.diagnostic('running switch: sampleCount → 0, accumTime → 0, then 50 ms at the first new sample');
+});
+
+test('the accumulator buffer supports both the wipe and the readback', (t) => {
+    // clearBuffer() requires COPY_DST, readImage() needs COPY_SRC, and the shaders bind it as
+    // storage; a missing COPY_DST would fail WebGPU validation on the resolution switch
+    const { pt } = simTracer();
+    const usage = pt.accumBuffer.usage;
+    assert.ok(usage & GPUBufferUsage.STORAGE, 'storage (both shaders)');
+    assert.ok(usage & GPUBufferUsage.COPY_SRC, 'COPY_SRC (readImage staging copies)');
+    assert.ok(usage & GPUBufferUsage.COPY_DST, 'COPY_DST (clearBuffer wipe)');
+    assert.equal(pt.accumBuffer.size, 800 * 600 * 16);
+    t.diagnostic(`accumulator usage 0x${usage.toString(16)}, ${pt.accumBuffer.size} bytes`);
+});
+
+test('readImage copies row by row with the fixed stride, and a pending reset reads as empty', async (t) => {
+    const { pt } = simTracer();
+    const raf = installRaf();
+    pt.setResolution(2);            // 400 × 300
+    raf.tick();                     // one sample
+    raf.restore();
+    const image = await pt.readImage();   // shipped per-row copies out of the 800-wide accumulator
+    assert.equal(image.length, 400 * 300 * 3);
+    const c = sampleValue(200, 150, 0);
+    const i = (150 * 400 + 200) * 3;
+    assert.ok(Math.abs(image[i] - c[0]) < 1e-6 && Math.abs(image[i + 1] - c[1]) < 1e-6,
+        'row 150 of the staging buffer holds accumulator row 150, not accumulator rows 0..149 of the full width');
+
+    // A reset followed by readImage (no dispatch in between) must not expose the old samples
+    pt.changed();
+    const empty = await pt.readImage();
+    assert.ok(empty.every(v => v === 0), 'a wiped accumulator reads as zero');
+    t.diagnostic(`${image.length / 3} pixels read with stride 800; reset read-back all zero`);
 });
 
 test('replica: PCG rand is uniform on [0, 1) and pcgHash decorrelates seeds', (t) => {

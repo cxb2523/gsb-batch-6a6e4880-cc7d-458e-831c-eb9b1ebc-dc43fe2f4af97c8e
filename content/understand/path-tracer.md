@@ -91,6 +91,17 @@ and no atomics on the image.
 A full-screen fragment pass then divides by the count, applies exposure, ACES or Reinhard tone mapping
 and the sRGB curve. Changing the camera or the scene clears the sum; exposure and tone mapping do not.
 
+The accumulator keeps a **fixed row stride** of 800 (the widest resolution) at every resolution scale.
+The compute shader writes pixel $(x, y)$ at $y \cdot 800 + x$ and the display pass reads the same index,
+so a pixel's slot never depends on the current width: switching between 100%, 75% and 50% changes only
+which rectangle of the buffer is in use, never how it is addressed. The display pass therefore reads
+exactly the samples the dispatch wrote, in 100% of cases.
+
+Changing the resolution is a full rebuild. The accumulator is cleared on the GPU by a `clearBuffer`
+submit queued after every frame already in flight, so an old-resolution frame still running cannot write
+into the new image; the sample count, accumulation clock, FPS window and ray statistics restart at 0,
+and one fresh sample is drawn. While paused that shows a single sample; a running run restarts at sample 1.
+
 ### Bounded work per frame
 
 A long GPU job can hang a machine, so the work per submit is capped: one sample per pixel per dispatch,

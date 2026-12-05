@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Path tracer: switching the render resolution now rebuilds the accumulation instead of just
+  resizing the dispatch. The accumulator's row stride is fixed (800 = the largest width) in both
+  the compute and display shaders, so the display pass reads exactly the pixels the dispatch wrote
+  at every scale (100%, 75%, 50%) instead of reinterpreting them at a different stride. A switch
+  wipes the whole accumulator on the GPU, in a submit ordered after every in-flight frame, then
+  resets the sample count, the accumulation clock, the FPS window, the ray statistics and the GPU
+  timing averages, and draws one fresh sample: while paused that is exactly one sample, and a
+  running accumulation restarts at sample 1 with its timers counting from the switch.
+
 ## [0.8.0] - 2026-11-05
 
 ### Added

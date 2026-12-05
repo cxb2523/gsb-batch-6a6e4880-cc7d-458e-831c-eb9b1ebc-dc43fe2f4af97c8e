@@ -7,6 +7,15 @@
 // light-transport parameter clears the sum; exposure and tone mapping only affect the display
 // pass, so they keep the accumulated samples.
 //
+// The accumulator always holds FULL_WIDTH × FULL_HEIGHT vec4s, and both shaders address it with
+// the SAME fixed row stride (ACCUM_WIDTH = FULL_WIDTH), not with the current resolution's width.
+// A pixel therefore lives at the same buffer index at every resolution scale: the display pass
+// can never reinterpret a smaller render at a larger stride (or the reverse). The compute
+// dispatch still covers only renderWidth × renderHeight. Changing the resolution is a full
+// rebuild (setResolution): it clears the whole accumulator on the GPU (queued after every
+// in-flight submit, so older frames cannot leak into the new image), resets the sample counter,
+// accumulation clock, FPS/ray statistics, and then draws one fresh sample.
+//
 // GPU workload bounds (a too-long GPU job per frame can hang the machine):
 //   - 1 sample per pixel per dispatch, 1 dispatch per animation frame, at most MAX_IN_FLIGHT
 //     frames queued on the GPU.
@@ -37,13 +46,21 @@
 //   offset 112  skyZenith   vec4<f32>  zenith color (xyz)                  -> Float32 view [28..31]
 //   offset 128  skyGround   vec4<f32>  color below the horizon (xyz)       -> Float32 view [32..35]
 //   offset 144  seed        u32        per-session random seed             -> Uint32 view [36]
-//   offset 148  (padding to the struct's 16-byte alignment)
+//   offset 148  stride      u32        accumulator row stride (ACCUM_WIDTH) -> Uint32 view [37]
 //
-// Display uniform (struct Display, 24 bytes, render shader):
+// Stride rule: the accumulator is one flat array<vec4<f32>> of ACCUM_WIDTH × FULL_HEIGHT
+// entries. The compute shader writes pixel (x, y) at y * params.stride + x with x < renderWidth
+// and y < renderHeight; the display shader reads pixel (x, y) at y * display.stride + x. Both
+// strides are ACCUM_WIDTH, so the index of a pixel does not depend on the resolution scale and
+// the two shaders always agree. The display reads only x < renderSize.x, y < renderSize.y.
+//
+// Display uniform (struct Display, 32 bytes, render shader):
 //   offset   0  renderSize  vec2<u32>  accumulator width, height           -> Uint32 view [0], [1]
 //   offset   8  canvasSize  vec2<u32>  canvas width, height                -> Uint32 view [2], [3]
 //   offset  16  toneMap     u32        0 = ACES, 1 = Reinhard              -> Uint32 view [4]
 //   offset  20  exposure    f32        linear multiplier 2^EV              -> Float32 view [5]
+//   offset  24  stride      u32        accumulator row stride (ACCUM_WIDTH) -> Uint32 view [6]
+//   offset  28  (padding to the struct's 16-byte alignment)
 //
 // Scene storage buffer: array<Prim>, 96 bytes (6 × vec4) per primitive. All fields are vec4 so
 // no vec3 alignment padding is involved:
@@ -71,8 +88,11 @@ const MAX_BOUNCES = 8;
 const MAX_IN_FLIGHT = 2;
 const FULL_WIDTH = 800;
 const FULL_HEIGHT = 600;
+// The accumulator's row stride, in vec4 pixels: fixed at the largest resolution for every
+// resolution scale, so a pixel's index is the same in the compute and display shaders
+const ACCUM_WIDTH = FULL_WIDTH;
 const PARAMS_SIZE = 160;
-const DISPLAY_SIZE = 24;
+const DISPLAY_SIZE = 32;
 const PRIM_SIZE = 96;
 const PRIM_WORDS = PRIM_SIZE / 4;
 
@@ -105,6 +125,7 @@ struct Params {
     skyZenith: vec4<f32>,
     skyGround: vec4<f32>,
     seed: u32,
+    stride: u32,     // accumulator row stride, ACCUM_WIDTH at every resolution
 }
 
 struct Prim {
@@ -604,7 +625,9 @@ fn cs_trace(@builtin(global_invocation_id) gid: vec3<u32>,
             @builtin(local_invocation_index) localIndex: u32) {
     var rays = 0u;
     if (gid.x < params.size.x && gid.y < params.size.y) {
-        let idx = gid.y * params.size.x + gid.x;
+        // Fixed row stride (ACCUM_WIDTH), not params.size.x: a pixel keeps the same buffer index
+        // at every resolution scale, so the display shader reads exactly what was written here
+        let idx = gid.y * params.stride + gid.x;
         var rng = pcgHash(idx ^ pcgHash(params.sampleCount * 9781u + params.seed));
         let path = tracePath(gid.xy, &rng);
         rays = path.rays;
@@ -643,6 +666,7 @@ struct Display {
     canvasSize: vec2<u32>,
     toneMap: u32,
     exposure: f32,
+    stride: u32,     // accumulator row stride, ACCUM_WIDTH at every resolution
 }
 
 @group(0) @binding(0) var<storage, read> accum: array<vec4<f32>>;
@@ -682,7 +706,8 @@ fn fs_main(frag: VertexOutput) -> @location(0) vec4<f32> {
     // The accumulator may be smaller than the canvas (resolution scale): nearest-pixel upscale
     let scale = vec2<f32>(display.renderSize) / vec2<f32>(display.canvasSize);
     let pixel = min(vec2<u32>(frag.position.xy * scale), display.renderSize - vec2<u32>(1u));
-    let sum = accum[pixel.y * display.renderSize.x + pixel.x];
+    // Same fixed stride as the compute shader, so this reads exactly the sample written for that pixel
+    let sum = accum[pixel.y * display.stride + pixel.x];
     if (sum.w <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
@@ -971,7 +996,8 @@ class PathTracer {
         this.sampleCount = 0;
         this.inFlight = 0;
         this.renderPending = false;
-        this.pendingReset = false;
+        this.accumEpoch = 0;         // bumped by resetAccumulation; drops stale readback results
+        this.clearAccumulator = false;   // wipe the accumulator in the next sample-0 submit
         this.fps = 0;
         this.framesSinceSample = 0;
         this.lastSampleTime = 0;
@@ -1010,10 +1036,75 @@ class PathTracer {
         this.renderHeight = Math.round(FULL_HEIGHT * s);
     }
 
+    // Resolution change: a complete rebuild, not just a new render size.
+    //  - renderWidth/renderHeight move to the new scale;
+    //  - the whole accumulator is cleared ON THE GPU by an clearBuffer submit. It is queued on the
+    //    same queue AFTER every submit already in flight, so a frame of the old resolution that is
+    //    still running cannot write into the new image (GPU work on one queue runs in submission
+    //    order); clearing the whole buffer (not just the new sub-rectangle) also drops the old
+    //    scale's rows, so nothing can be read back out of range or mixed in;
+    //  - sampleCount restarts at 0, so the next dispatch overwrites instead of adding;
+    //  - the accumulation clock, FPS counter, ray statistics and GPU timing averages restart;
+    //  - one fresh sample is drawn and displayed (while paused this is exactly one render).
+    setResolution(scaleIndex) {
+        const i = Math.min(Math.max(Number.isNaN(scaleIndex) ? 0 : Math.trunc(scaleIndex), 0), RESOLUTION_SCALES.length - 1);
+        this.scaleIndex = i;
+        this.resizeRender();
+        this.resetAccumulation();
+        this.requestFrame();
+    }
+
+    // Anything that changes the image: drop the accumulated samples and draw one fresh sample
+    changed() {
+        this.resetAccumulation();
+        this.requestFrame();
+    }
+
+    // Discards every accumulated sample. The next dispatch is sample 0, which overwrites instead of
+    // adding; a wipe is queued for it as well, so no old rows (of any resolution) can survive even
+    // outside the new render rectangle.
+    resetAccumulation() {
+        this.sampleCount = 0;   // the next dispatch overwrites instead of adding
+        this.fps = 0;
+        this.framesSinceSample = 0;
+        this.lastSampleTime = performance.now();
+        this.raysLastFrame = 0;
+        this.readbackWanted = true;   // measure rays again from the first sample of the new run
+        // readbackBusy is left as it is: a readback buffer must not be written while it is mapping,
+        // and the epoch check below makes its result (old run) be ignored rather than recorded
+        this.accumStart = performance.now();
+        this.accumTime = 0;
+        this.gpuTimer.resetAverages();
+        // A pending wipe stays pending: the submit that draws sample 0 performs it (or readImage
+        // does, if the run never restarts)
+        this.clearAccumulator = true;
+        this.accumEpoch++;
+    }
+
+    // Records the accumulator wipe into `encoder` (a whole-buffer clearBuffer, so no stale rows of
+    // any previous resolution survive anywhere in the buffer)
+    encodeAccumulatorClear(encoder) {
+        encoder.clearBuffer(this.accumBuffer, 0, ACCUM_WIDTH * FULL_HEIGHT * 16);
+    }
+
+    // While paused, coalesce changes into one sample + display per animation frame
+    requestFrame() {
+        if (this.running || this.renderPending || this.destroyed) return;
+        this.renderPending = true;
+        requestAnimationFrame(() => {
+            this.renderPending = false;
+            if (this.running || this.destroyed) return;
+            if (this.converged) this.present(); else this.frame();
+            if (this.onStats) this.onStats();
+        });
+    }
+
     setupBuffers() {
         this.accumBuffer = this.device.createBuffer({
-            size: FULL_WIDTH * FULL_HEIGHT * 16,   // vec4<f32> per pixel at the largest resolution
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC   // COPY_SRC: read back by readImage()
+            // vec4<f32> per pixel at the largest resolution (the stride never changes)
+            size: ACCUM_WIDTH * FULL_HEIGHT * 16,
+            // COPY_SRC: read back by readImage(); COPY_DST: clearBuffer() needs it for the wipe
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
         });
         this.primBuffer = this.device.createBuffer({
             size: MAX_PRIMS * PRIM_SIZE,
@@ -1186,30 +1277,6 @@ class PathTracer {
         this.changed();
     }
 
-    // Anything that changes the image: clear the accumulator and draw one fresh sample
-    changed() {
-        this.resetAccumulation();
-        this.requestFrame();
-    }
-
-    resetAccumulation() {
-        this.sampleCount = 0;   // the next dispatch overwrites instead of adding
-        this.accumStart = performance.now();
-        this.accumTime = 0;
-    }
-
-    // While paused, coalesce changes into one sample + display per animation frame
-    requestFrame() {
-        if (this.running || this.renderPending || this.destroyed) return;
-        this.renderPending = true;
-        requestAnimationFrame(() => {
-            this.renderPending = false;
-            if (this.running || this.destroyed) return;
-            if (this.converged) this.present(); else this.frame();
-            if (this.onStats) this.onStats();
-        });
-    }
-
     // Writes the compute uniforms; see the Params layout table at the top of the file
     writeParams() {
         const { eye, forward, right, up } = cameraBasis(this.camera);
@@ -1232,7 +1299,7 @@ class PathTracer {
         f.set([...(env.zenith || [0, 0, 0]), 0], 28);
         f.set([...(env.ground || [0, 0, 0]), 0], 32);
         u[36] = this.seedValue;
-        u[37] = 0;
+        u[37] = ACCUM_WIDTH;   // fixed accumulator row stride, the same value the display reads
         u[38] = 0;
         u[39] = 0;
         this.device.queue.writeBuffer(this.paramsBuffer, 0, this.params);
@@ -1246,6 +1313,7 @@ class PathTracer {
         this.displayU32[3] = this.canvas.height;
         this.displayU32[4] = this.toneMap;
         this.displayF32[5] = Math.pow(2, this.exposureEV);
+        this.displayU32[6] = ACCUM_WIDTH;   // fixed accumulator row stride, the same value the compute shader writes
         this.device.queue.writeBuffer(this.displayBuffer, 0, this.displayData);
     }
 
@@ -1289,6 +1357,13 @@ class PathTracer {
 
         const commandEncoder = this.device.createCommandEncoder();
         commandEncoder.clearBuffer(this.counterBuffer);
+        // After a reset, sample 0 wipes the accumulator first, in this same submit: the wipe is
+        // ordered after every earlier submit (old-resolution frames finish before it) and before
+        // the dispatch below (which then overwrites, sampleCount = 0)
+        if (this.clearAccumulator) {
+            this.encodeAccumulatorClear(commandEncoder);
+            this.clearAccumulator = false;
+        }
         const computePass = commandEncoder.beginComputePass(this.gpuTimer.computePassDescriptor('trace'));
         computePass.setPipeline(this.tracePipeline);
         computePass.setBindGroup(0, this.traceBindGroup);
@@ -1297,14 +1372,16 @@ class PathTracer {
 
         // 4-byte ray-count readback, at most one outstanding, only when stats are due
         const readback = this.readbackWanted && !this.readbackBusy;
+        const epoch = this.accumEpoch;
         if (readback) commandEncoder.copyBufferToBuffer(this.counterBuffer, 0, this.readbackBuffer, 0, 4);
-
         this.encodeDisplay(commandEncoder, true);
         this.gpuTimer.resolve(commandEncoder);
         this.device.queue.submit([commandEncoder.finish()]);
-        this.gpuTimer.read();
         this.sampleCount++;
         this.accumTime = performance.now() - this.accumStart;
+        // Never await in the animation loop; the averages were reset at the last reset, so a timing
+        // from a frame submitted just before it only adds one (old-resolution) EMA sample
+        this.gpuTimer.read();
 
         this.inFlight++;
         this.device.queue.onSubmittedWorkDone().then(() => { this.inFlight--; });
@@ -1313,9 +1390,11 @@ class PathTracer {
             this.readbackBusy = true;
             this.readbackWanted = false;
             this.readbackBuffer.mapAsync(GPUMapMode.READ).then(() => {
-                this.raysLastFrame = new Uint32Array(this.readbackBuffer.getMappedRange())[0];
+                const rays = new Uint32Array(this.readbackBuffer.getMappedRange())[0];
                 this.readbackBuffer.unmap();
                 this.readbackBusy = false;
+                // A reset since this frame was submitted makes the count belong to the old run
+                if (epoch === this.accumEpoch) this.raysLastFrame = rays;
             }).catch(() => { this.readbackBusy = false; });
         }
     }
@@ -1331,6 +1410,12 @@ class PathTracer {
             this.writeParams();
             const encoder = this.device.createCommandEncoder();
             if (s === 0) encoder.clearBuffer(this.counterBuffer);
+            // A reset before tracing (setResolution / changed) wipes the accumulator first, so
+            // sample 0 cannot add onto samples of a previous run or resolution
+            if (s === 0 && this.clearAccumulator) {
+                this.encodeAccumulatorClear(encoder);
+                this.clearAccumulator = false;
+            }
             const pass = encoder.beginComputePass(timer ? timer.computePassDescriptor('trace') : {});
             pass.setPipeline(this.tracePipeline);
             pass.setBindGroup(0, this.traceBindGroup);
@@ -1352,12 +1437,23 @@ class PathTracer {
         return { gpuMs: result ? result.total : null, wallMs, rays };
     }
 
-    // The accumulated mean radiance, (r, g, b) per pixel in row order (renderWidth × renderHeight × 3)
+    // The accumulated mean radiance, (r, g, b) per pixel in row order (renderWidth × renderHeight × 3).
+    // Rows are copied one by one because the accumulator's stride is ACCUM_WIDTH, not renderWidth.
     async readImage() {
         const pixels = this.renderWidth * this.renderHeight;
         const staging = this.device.createBuffer({ size: pixels * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
         const encoder = this.device.createCommandEncoder();
-        encoder.copyBufferToBuffer(this.accumBuffer, 0, staging, 0, pixels * 16);
+        // A pending reset means nothing valid was accumulated yet: wipe it so this reads zeros
+        // (plus whatever zero-weight samples a sample 0 dispatch added) instead of an older run
+        if (this.clearAccumulator) {
+            this.encodeAccumulatorClear(encoder);
+            this.clearAccumulator = false;
+        }
+        const rowBytes = this.renderWidth * 16;
+        const srcStride = ACCUM_WIDTH * 16;   // = this.accumBuffer's row pitch
+        for (let y = 0; y < this.renderHeight; y++) {
+            encoder.copyBufferToBuffer(this.accumBuffer, y * srcStride, staging, y * rowBytes, rowBytes);
+        }
         this.device.queue.submit([encoder.finish()]);
         try {
             await staging.mapAsync(GPUMapMode.READ);
@@ -1376,6 +1472,8 @@ class PathTracer {
     start() {
         if (this.running) return;
         this.running = true;
+        // The FPS window restarts with every (re)start; the accumulation clock keeps running
+        // across a pause unless a reset already restarted it at the switch
         this.framesSinceSample = 0;
         this.lastSampleTime = performance.now();
         this.readbackWanted = true;
@@ -1525,10 +1623,10 @@ export async function initPathTracer(gpuDevice) {
     }
 
     resolutionSelect.addEventListener('change', (e) => {
-        const i = parseInt(e.target.value, 10);
-        tracer.scaleIndex = Math.min(Math.max(Number.isNaN(i) ? 0 : i, 0), RESOLUTION_SCALES.length - 1);
-        tracer.resizeRender();
-        tracer.changed();
+        // A full rebuild: new size, cleared accumulator, sample count and clocks back to 0, one sample
+        tracer.setResolution(parseInt(e.target.value, 10));
+        resolutionSelect.value = String(tracer.scaleIndex);
+        showState();
         updateOutput();
     });
 
