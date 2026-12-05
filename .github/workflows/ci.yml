@@ -46,6 +46,11 @@ jobs:
           npm init -y >/dev/null
           npm install --no-audit --no-fund jsdom @shaderfrog/glsl-parser
 
+      - name: Verify occupancy request sequencing & microphysics LUT synchronization
+        env:
+          NODE_PATH: /tmp/cf-ci-harness/node_modules
+        run: node tools/sync_test.js
+
       - name: Verify WebGL2 GLSL ES 3.00 shaders AST & negative control
         env:
           NODE_PATH: /tmp/cf-ci-harness/node_modules

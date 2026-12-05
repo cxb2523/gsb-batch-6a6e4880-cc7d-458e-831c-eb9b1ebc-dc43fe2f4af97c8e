@@ -4,7 +4,7 @@
  * 作者：Heinrich.Z & Tianyuan.J.Z
  * Copyright © 2026 Tianyuan.J.Z (Zhang Heinrich). All Rights Reserved. See LICENSE-TERMS.md.
  *
- * 关于空区间跳过的两个坑（踩过，别再踩）：
+ * 关于空区间跳过的三个坑（踩过，别再踩）：
  *   1. occ 是 2.5 km 粗网格上的“体素内密度最大值”，子采样只有 2×2×2，
  *      而密度场的细节项最细约 0.1 km——粗网格必然漏判。实测 1309 个空体素里
  *      有 205 个其实藏着密度 0.5 的云。漏判体素被跳过时，光学厚度按 stepSize
@@ -12,6 +12,11 @@
  *      对策：occ 出 worker 前先做 1 邻域膨胀（max 滤波），宁可少跳也不抽掉云。
  *   2. 云体随 uWind*uTime 平移，但 occ 是在 t=0 的噪声空间里算的。
  *      直接按世界坐标采样会随时间漂移错配，所以下面统一换算到噪声空间再查 occ。
+ *   3. Worker 是异步的，参数连改会同时挂多个计算任务。没有代次校验时，先发出的
+ *      旧请求若晚于新请求返回，就会用旧云场网格覆盖新网格；且新结果返回前旧网格
+ *      仍在生效，旧“空体素”会把新云挖空。对策：occSeq 单调序号 + reqId 回传校验，
+ *      过期结果直接丢弃；requestOccupancy 同时立即 invalidateOccupancy()，
+ *      新网格到达前回退普通步进（见 setOccupancy/requestOccupancy）。
  */
 (function (global) {
   'use strict';
@@ -315,7 +320,15 @@
         } else if(uViewMode == 2){
           sc = pressureColor(pressAt(pos.y)) * (0.5 + 0.5 * lt);
         } else if(uViewMode == 3){
-          sc = tintOf(lwcAt(d, pos.y)) * (0.6 + 0.4 * lt);
+          // 液水视图底色固定走 LWC 色标；但当用户另外开启微物理着色叠加时，
+          // 叠加块会按 uTintField 的 LUT 再混色，这里若仍涂 LWC 色就会出现
+          // “LWC 色 + tint 色”双重着色、与 2D 图例（tintField 色标）对不上。
+          // 此时改用中性灰度底，让叠加 LUT 成为唯一生效的色标定义。
+          if(uTintField > 0){
+            sc = vec3(clamp(d, 0.0, 1.0));
+          } else {
+            sc = tintOf(lwcAt(d, pos.y)) * (0.6 + 0.4 * lt);
+          }
         } else {
           sc = vec3(clamp(d, 0.0, 1.0));
         }
@@ -405,6 +418,8 @@
   const OCC_WORKER_SRC = `
   self.onmessage = function(e){
     var d = e.data; if(!d || d.type !== 'compute') return;
+    // reqId 原样回传：主线程只接受最新一次请求的结果，晚到的旧结果必须丢弃
+    var reqId = d.reqId || 0;
     var layers = d.layers;
     var dim = d.dim, domX = d.domX, maxAlt = d.maxAlt, subs = d.subs || 1;
     var data = new Float32Array(dim*dim*dim);
@@ -451,7 +466,7 @@
             var v=data[(kk*dim+jj)*dim+ii]; if(v>m) m=v; } } }
       out[(k2*dim+j2)*dim+i2] = m;
     }
-    self.postMessage({type:'done', buf: out.buffer, dim: dim}, [out.buffer]);
+    self.postMessage({type:'done', reqId: reqId, buf: out.buffer, dim: dim}, [out.buffer]);
   };`;
 
   // ----------------------- 渲染器类 -----------------------
@@ -507,14 +522,22 @@
     this._lastT = performance.now(); this._ema = 16; this._lastPrT = 0;
 
     // occupancy 3D 纹理 + Worker
+    // 时序协议：每次 requestOccupancy 递增 occSeq 并让 Worker 原样回传；
+    // 只有 reqId === occSeq 的结果才允许上传，过期结果直接丢弃——
+    // 否则快速连改参数时，先发出的旧请求若晚于新请求返回，就会用旧云场网格覆盖新网格。
     this.occTex = null; this.occAvail = 0.0;
+    this.occSeq = 0; this.occAppliedSeq = 0;
     this.occSkip = OCC_DOM / OCC_DIM;
-    this.worker = null;
+    this.worker = null; this._workerUrl = null;
     try {
       const blob = new Blob([OCC_WORKER_SRC], { type: 'application/javascript' });
-      this.worker = new Worker(URL.createObjectURL(blob));
+      this._workerUrl = URL.createObjectURL(blob);
+      this.worker = new Worker(this._workerUrl);
       this.worker.onmessage = (ev) => {
-        if (ev.data && ev.data.type === 'done') this.setOccupancy(ev.data.buf, ev.data.dim);
+        if (!ev.data || ev.data.type !== 'done') return;
+        // 负向用例的核心防线：过期 Worker 结果不得覆盖最新云场
+        if (ev.data.reqId !== this.occSeq) return;
+        this.setOccupancy(ev.data.buf, ev.data.dim, ev.data.reqId);
       };
       this.worker.onerror = () => { this.worker = null; };
     } catch (e) { this.worker = null; }
@@ -525,8 +548,10 @@
 
   CloudRenderer.VIEWS = { real: 0, temp: 1, pressure: 2, water: 3, coverage: 4 };
 
-  CloudRenderer.prototype.setOccupancy = function (buf, dim) {
+  CloudRenderer.prototype.setOccupancy = function (buf, dim, reqId) {
     const gl = this.gl;
+    // 双保险：即便调用方绕过 onmessage 直接送入，也只接受与当前最新请求同代的数据
+    if (reqId != null && reqId !== this.occSeq) return;
     try {
       if (!this.occTex) this.occTex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_3D, this.occTex);
@@ -539,21 +564,49 @@
       gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
       this.occAvail = 1.0; this.occDim = dim;
+      this.occAppliedSeq = this.occSeq;
     } catch (e) { this.occAvail = 0.0; }
   };
 
+  // 云场已变但新网格尚未算出期间，立即停用旧网格：
+  // 旧网格按旧云场标记的“空体素”可能正好落在新云体上，继续跳过会把新云挖成
+  // 体素对齐的半透明方块。停用后着色器回退为普通步进，宁可慢几帧也不抽云。
+  CloudRenderer.prototype.invalidateOccupancy = function () {
+    this.occAvail = 0.0;
+    this.occAppliedSeq = 0;
+  };
+
   CloudRenderer.prototype.requestOccupancy = function () {
-    if (!this.worker) return;
+    if (!this.worker) return 0;
     const S = Atmosphere.STATE;
     const layers = Atmosphere.effectiveLayers().map(L => ({
       base: L.base, top: L.top, coverage: L.coverage, density: L.density,
       scale: L.scale, detail: L.detail, type: L.type,
     }));
+    const reqId = ++this.occSeq;
+    // 新请求一旦发出，旧网格即刻失效（Worker 返回前画面按无跳过网格渲染）
+    this.invalidateOccupancy();
     // 不传风：occ 建在噪声空间里，与 uTime 无关，云的平移在着色器采样时补偿。
     this.worker.postMessage({
-      type: 'compute', layers,
+      type: 'compute', reqId, layers,
       dim: OCC_DIM, domX: OCC_DOM, maxAlt: Atmosphere.MAX_ALT, subs: 2,
     });
+    return reqId;
+  };
+
+  // 资源释放与创建成对：Worker / Blob URL / occ 纹理 / LUT 纹理 / 占位纹理 / TAA 目标
+  CloudRenderer.prototype.dispose = function () {
+    const gl = this.gl;
+    if (this.worker) { try { this.worker.terminate(); } catch (e) {} this.worker = null; }
+    if (this._workerUrl) { try { URL.revokeObjectURL(this._workerUrl); } catch (e) {} this._workerUrl = null; }
+    if (this.occTex) { gl.deleteTexture(this.occTex); this.occTex = null; }
+    if (this._e3d) { gl.deleteTexture(this._e3d); this._e3d = null; }
+    if (this._lutTex) { gl.deleteTexture(this._lutTex); this._lutTex = null; this._lutId = null; }
+    if (this.fboScene) { gl.deleteFramebuffer(this.fboScene); gl.deleteTexture(this.sceneTex); this.fboScene = null; this.sceneTex = null; }
+    for (let i = 0; i < 2; i++) {
+      if (this.fboAcc && this.fboAcc[i]) { gl.deleteFramebuffer(this.fboAcc[i]); gl.deleteTexture(this.accTex[i]); this.fboAcc[i] = null; this.accTex[i] = null; }
+    }
+    this.occAvail = 0.0;
   };
 
   CloudRenderer.prototype.resetAccum = function () { this.accReset = true; };
@@ -731,13 +784,17 @@
     gl.uniform1f(u.uSliceAlt, Atmosphere.STATE.sliceAlt);
     gl.uniform1f(u.uSliceOn, Atmosphere.STATE.showSlice ? 1 : 0);
 
-    // 微物理着色叠加：区间来自 CMap，与 2D 图例同源
+    // 微物理着色叠加：LUT / 归一化区间 / 2D 图例三者必须同源（都取自 CMap 同一份定义）。
+    // activeMapId 是“当前实际绑定到着色器的色标”：
+    //   液水视图(viewMode=water)且未开叠加 → lwc；开启叠加 → tintField 对应色标；
+    //   其余视图未开叠加时纹理不参与颜色计算，仍绑定 lwc 占位。
     const S = Atmosphere.STATE;
     const field = S.tintField || 'off';
-    const mapId = field === 'off' ? 'lwc' : field;
-    const cm = global.CMap && global.CMap.CMAPS[mapId];
-    const range = cm ? cm.range : [0, 1.5];
     const tintCode = field === 'off' ? 0 : (field === 'lwc' ? 1 : field === 'beta' ? 2 : field === 're' ? 3 : 4);
+    // 开启叠加 → 用 tintField 对应色标；未开叠加 → 液水视图着 LWC 色，其余视图 LUT 不参与颜色（lwc 占位）
+    const activeMapId = (tintCode > 0) ? field : 'lwc';
+    const cm = global.CMap && global.CMap.CMAPS[activeMapId];
+    const range = cm ? cm.range : [0, 1.5];
     gl.uniform1i(u.uTintField, tintCode);
     gl.uniform1f(u.uTintAmt, S.tintAmt == null ? 0.45 : S.tintAmt);
     gl.uniform2f(u.uTintRange, range[0], range[1]);
@@ -770,10 +827,18 @@
     gl.uniform2f(u.uSeedDir, Math.sin(goRad), Math.cos(goRad));
     gl.uniform3f(u.uSeedParams, sd.width || 2.2, sd.diffK || 0.30, eff);
 
-    // 色标 LUT：先确保纹理存在，再按需刷新（顺序反了会绑到空纹理上）
+    // 色标 LUT：先确保纹理存在，再按需刷新（顺序反了会绑到空纹理上）。
+    // 刷新条件：① 首次创建；② tintField/视图切换导致色标 id 变化；
+    //          ③ CMap 定义本身被替换（lutVersion 变化）——同 id 也必须重传，
+    //             否则 3D 云色停留在旧色标，而 2D 图例已经用新定义渲染。
     if (global.CMap) {
-      if (!this._lutTex) this._makeLut(gl, mapId);
-      else if (this._lutId !== mapId) { this._setLut(gl, mapId); this._lutId = mapId; }
+      const lutVer = global.CMap.version || 0;
+      if (!this._lutTex) this._makeLut(gl, activeMapId);
+      else if (this._lutId !== activeMapId || this._lutVer !== lutVer) {
+        this._setLut(gl, activeMapId);
+        this._lutId = activeMapId;
+      }
+      this._lutVer = lutVer;
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this._lutTex);
       gl.uniform1i(u.uTintTex, 1);
@@ -783,9 +848,10 @@
 
   // 256×1 色标纹理；CMap 定义改了这里跟着变，3D 与 2D 图例不会各画各的
   CloudRenderer.prototype._makeLut = function (gl, id) {
-    this._lutTex = gl.createTexture();
+    this._lutTex = gl.createTexture();   // 仅在不存在时创建一次，避免重复创建纹理
     this._setLut(gl, id);
     this._lutId = id;
+    this._lutVer = (global.CMap && global.CMap.version) || 0;
     return this._lutTex;
   };
   CloudRenderer.prototype._setLut = function (gl, id) {

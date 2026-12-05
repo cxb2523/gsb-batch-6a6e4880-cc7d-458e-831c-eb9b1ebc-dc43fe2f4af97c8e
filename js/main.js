@@ -144,11 +144,20 @@
         catch (e) { showLoadError('loading.renderErr', e); return; }
       }
 
-      // 生命期推进会改变积云/积雨云的云顶高度，occ 粗网格得跟着刷新，
-      // 否则云长高了而 occ 还是旧的（风致平移已在着色器里按噪声空间补偿，不用管）。
-      if (S.playing && S.autoLife) {
+      // 凡能在播放中改变 effectiveLayers() 几何/密度的过程，occ 粗网格都必须周期性重算，
+      // 否则网格与当前云场脱节：旧“空体素”落在新云体上就会把云抽成方块。
+      //   · autoLife 生命期：积云/积雨云云顶与覆盖度随 lifePhase 起伏
+      //   · Kessler 降水耗云质量反馈（washoutFeedback）：qr/qi 实时削减各层有效密度，
+      //     与 autoLife 是否开启无关
+      //   · thermoCoupledBase：环境温度变化经 LCL 持续重锚 cu/cb 云底
+      // 风致平移不重算——occ 建在 t=0 噪声空间，着色器采样时按 uWind*uTime 换算补偿。
+      const kesLive = !!(global.Kessler && S.kessler && S.kessler.on && S.kessler.washoutFeedback !== false);
+      const occDriverLive = S.playing && (S.autoLife || kesLive || S.thermoCoupledBase);
+      if (occDriverLive) {
         occRefreshT += dt;
         if (occRefreshT >= 2) { occRefreshT = 0; renderer.requestOccupancy(); }
+      } else {
+        occRefreshT = 0;
       }
 
       const hudMode = document.getElementById('hud-mode');

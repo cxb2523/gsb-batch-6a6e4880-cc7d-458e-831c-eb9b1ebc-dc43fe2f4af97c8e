@@ -100,5 +100,11 @@
       '</div>';
   }
 
-  global.CMap = { CMAPS, ORDER, norm, sample, css, gradientCSS, lut, barHTML };
+  // 定义版本号：任何对色标/区间的运行时修改都必须 bumpVersion()，
+  // 渲染器据此判断“同 id 的 LUT 是否需要重新上传”，保证 3D LUT 与 2D 图例永不脱节。
+  let version = 0;
+  function bumpVersion() { version++; return version; }
+
+  global.CMap = { CMAPS, ORDER, norm, sample, css, gradientCSS, lut, barHTML, bumpVersion,
+    get version() { return version; } };
 })(window);
