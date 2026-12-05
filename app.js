@@ -24,6 +24,10 @@ let deletedPlacement = null;
 let inventoryUndoTimer = null;
 let placementUndoTimer = null;
 let packingController = null;
+// Resolves when the currently registered packing/batch run has fully settled (its finally ran).
+// A container resize must cancel an in-flight run and await this before touching the layout,
+// so a stale task callback can never write items back against the old dimensions.
+let packingRunDone = Promise.resolve();
 let bestAutoResult = null;
 let solutionAttempt = 0;
 let packingSeed = 20260617;
@@ -66,6 +70,34 @@ function setWorkspaceStatus(message) {
 
 function cancelPacking() {
     packingController?.abort();
+}
+
+// Registers the active packing/batch AbortController and returns the settle callback that
+// every run must invoke from its `finally` block. The returned promise lets a resize wait
+// for the old task's asynchronous loop and UI cleanup to finish before relayout.
+function beginPackingRun(controller) {
+    packingController = controller;
+    let resolveDone;
+    packingRunDone = new Promise(resolve => { resolveDone = resolve; });
+    return function endPackingRun() {
+        if (packingController === controller) packingController = null;
+        resolveDone();
+    };
+}
+
+async function cancelPackingAndWaitForSettlement() {
+    const controller = packingController;
+    if (!controller) return;
+    controller.abort();
+    const done = packingRunDone;
+    // Backstop only: production runs always settle via finally (workers have a 15s timeout,
+    // manual batches yield and observe the abort flag).
+    await Promise.race([
+        done,
+        new Promise(resolve => setTimeout(resolve, 20000))
+    ]);
+    // Drain the finally's microtask tail.
+    await Promise.resolve();
 }
 
 function requestRender() {
@@ -619,25 +651,93 @@ function updateContainer3D() {
     }
 
     orbitControls.target.set(0, SCENE_FLOOR_Y + h / 2, 0);
-    updateManualSliderBounds();
 
     if (dimensionsChanged) {
         invalidateAutoLayout();
         fitCamera();
-        if (placedItems.length > 0) {
-            placedItems.forEach(item => {
-                clampItemPosition(item);
-                const mesh = renderedItemMeshes.get(item.id);
-                if (mesh) updateMeshPosition(mesh, item);
-            });
-            checkManualPlacementCollisions();
-            renderPlacedItemsListUI();
-            updateCoordUI();
-            updateRotationGridUI();
-        }
+        alignManualLayoutToNewBin();
+    } else {
+        // Unit switches or redundant events still need the slider ranges refreshed.
+        updateManualSliderBounds();
+        updateRotationGridUI();
     }
 
     updateStats();
+    requestRender();
+}
+
+// Bin dimension change entry point. When a background packing run or a manual batch is in
+// flight we first cancel it and wait for its async loop/finally to settle; otherwise the
+// resize alignment below could race a late callback that writes items against the old bin.
+function handleBinDimensionsChange() {
+    if (packingController) {
+        void synchronizeResizeAfterPackingSettles();
+    } else {
+        updateContainer3D();
+    }
+}
+
+async function synchronizeResizeAfterPackingSettles() {
+    await cancelPackingAndWaitForSettlement();
+    updateContainer3D();
+}
+
+// One-shot alignment of the manual workspace after the container bounds changed:
+// clamp every item to the NEW boundaries first, rebuild every mesh's grid position, then
+// reconcile the selection helper / TransformControls binding, coordinate sliders
+// (min/max/current in the active unit), six-pose availability, list coordinate text and
+// collision/out-of-bounds/support validation so all red highlights and the alert banner
+// describe the same clamped layout.
+function alignManualLayoutToNewBin() {
+    // 1) Clamp canonical coordinates for every placed item. An item larger than a new
+    //    dimension cannot be kept inside (clamp collapses that axis to 0); validation below
+    //    then reports it as out-of-bounds and paints it red.
+    for (const item of placedItems) clampItemPosition(item);
+
+    // 2) Rebuild the corresponding 3D grid position for every existing mesh.
+    for (const item of placedItems) {
+        const mesh = renderedItemMeshes.get(item.id);
+        if (mesh) updateMeshPosition(mesh, item);
+    }
+
+    // 3) Rebuild the list rows with the clamped coordinate text and selection state.
+    renderPlacedItemsListUI();
+
+    // 4) Reconcile the current selection against the live item/mesh maps.
+    if (selectedPlacedItem) {
+        const stillPresent = placedItems.some(item => item.id === selectedPlacedItem.id);
+        const mesh = renderedItemMeshes.get(selectedPlacedItem.id);
+        if (!stillPresent || !mesh) {
+            // Selection references a released grid (item removed by a racing task or delete):
+            // tear down helper + TransformControls binding instead of leaving a stale gizmo.
+            selectPlacedItemById(null);
+            checkManualPlacementCollisions();
+            return;
+        }
+
+        selectedBoxMesh = mesh;
+        if (transformControls && transformControls.object !== mesh) {
+            transformControls.attach(mesh);
+            transformControls.setMode(gizmoMode);
+        }
+        if (!selectionBoxHelper || selectionBoxHelper.parent !== mesh) {
+            createSelectionHelper(mesh);
+        }
+        const coordsGroup = document.getElementById('manual-coords-group');
+        if (coordsGroup) coordsGroup.style.display = 'block';
+
+        updateManualStatusCard();
+        updateManualSliderBounds();
+        updateCoordUI();
+        updateRotationGridUI();
+    } else {
+        updateManualSliderBounds();
+        updateRotationGridUI();
+    }
+
+    // 5) Re-run collision / out-of-bounds / support checks against the clamped layout and
+    //    sync red mesh materials plus the alert banner.
+    checkManualPlacementCollisions();
     requestRender();
 }
 
@@ -944,7 +1044,7 @@ async function calculatePacking(explore = false) {
     packingSeed = explore ? (packingSeed + 0x9e3779b9) >>> 0 : 20260617;
 
     const controller = new AbortController();
-    packingController = controller;
+    const endPackingRun = beginPackingRun(controller);
     const button = document.getElementById('run-pack-btn');
     const alternativeButton = document.getElementById('alternative-pack-btn');
     button.disabled = true;
@@ -1009,7 +1109,7 @@ async function calculatePacking(explore = false) {
         }
     } finally {
         clearTimeout(loadingTimer);
-        if (packingController === controller) packingController = null;
+        endPackingRun();
         closeOverlay('loading-modal');
         button.disabled = false;
         button.removeAttribute('aria-busy');
@@ -1111,7 +1211,7 @@ async function manuallyPlaceItem(invItem) {
     }
 
     const controller = new AbortController();
-    packingController = controller;
+    const endPackingRun = beginPackingRun(controller);
     document.querySelectorAll('.place-one-btn').forEach(button => { button.disabled = true; });
     setWorkspaceStatus(`正在放入 ${quantity} 件 ${invItem.name}`);
     document.getElementById('loading-description').textContent = `正在放入 0 / ${quantity} 件`;
@@ -1166,7 +1266,7 @@ async function manuallyPlaceItem(invItem) {
         showWarningModal('error', '批量放入未完成', error.message, `已放入 ${added} 件，原有物品已保留。`);
     } finally {
         clearTimeout(loadingTimer);
-        if (packingController === controller) packingController = null;
+        endPackingRun();
         closeOverlay('loading-modal');
         document.querySelectorAll('.qty-input').forEach(syncPlaceButton);
         updateStats();
@@ -1277,7 +1377,6 @@ function selectPlacedItemById(id) {
 function updateManualSliderBounds() {
     if (!selectedPlacedItem || activeMode !== 'manual' || !lastBinDimensions) return;
     const { l: binL, w: binW, h: binH } = lastBinDimensions;
-    const spec = Units.getLengthSpec(lengthUnit);
 
     const bounds = [
         ['slider-x', Math.max(0, Units.toDisplayLength(binW - selectedPlacedItem.rw, lengthUnit))],
@@ -1290,8 +1389,26 @@ function updateManualSliderBounds() {
         if (!slider) continue;
         slider.min = '0';
         slider.max = Units.formatCleanNumber(maxDisplay, 4);
-        slider.step = String(spec.sliderStep);
+        // Free precision: the coordinate must survive unit conversion and fractional item
+        // dimensions. A coarse unit step (e.g. 0.5 in / 5 mm / 1 cm) makes the range input
+        // snap the assigned value to its step grid, so the thumb and slider.value would no
+        // longer match the real clamped coordinate.
+        slider.step = 'any';
     }
+}
+
+// Assigns a converted coordinate to a range slider without the browser snapping it to a
+// coarse step or clamping it past the freshly rebuilt min/max due to rounding.
+function setCoordSliderValue(id, displayValue) {
+    const slider = document.getElementById(id);
+    if (!slider) return;
+    let value = Number(displayValue);
+    if (!Number.isFinite(value)) value = 0;
+    const min = Number(slider.min);
+    const max = Number(slider.max);
+    if (Number.isFinite(min)) value = Math.max(min, value);
+    if (Number.isFinite(max)) value = Math.min(max, value);
+    slider.value = Units.formatCleanNumber(value, 4);
 }
 
 function updateRotationGridUI() {
@@ -1323,9 +1440,9 @@ function updateCoordUI() {
     const yDisp = Units.toDisplayLength(selectedPlacedItem.y, lengthUnit);
     const zDisp = Units.toDisplayLength(selectedPlacedItem.z, lengthUnit);
 
-    document.getElementById('slider-x').value = Units.formatCleanNumber(xDisp, 4);
-    document.getElementById('slider-y').value = Units.formatCleanNumber(yDisp, 4);
-    document.getElementById('slider-z').value = Units.formatCleanNumber(zDisp, 4);
+    setCoordSliderValue('slider-x', xDisp);
+    setCoordSliderValue('slider-y', yDisp);
+    setCoordSliderValue('slider-z', zDisp);
 
     document.getElementById('val-x').innerText = `${Units.formatLength(selectedPlacedItem.x, lengthUnit)} ${lengthUnit}`;
     document.getElementById('val-y').innerText = `${Units.formatLength(selectedPlacedItem.y, lengthUnit)} ${lengthUnit}`;
@@ -1342,9 +1459,7 @@ function updateCoordUI() {
 
 function clampItemPosition(item) {
     const { l: binL, w: binW, h: binH } = lastBinDimensions;
-    item.x = Math.max(0, Math.min(item.x, binW - item.rw));
-    item.y = Math.max(0, Math.min(item.y, binH - item.rh));
-    item.z = Math.max(0, Math.min(item.z, binL - item.rd));
+    Packer.clampItemToBin(item, binW, binH, binL);
 }
 
 function applyItemRotation(rot, { keepCenter = true } = {}) {
@@ -1488,6 +1603,11 @@ function removeSelectedPlacedItem() {
     }, 10000);
 
     placedItems = placedItems.filter(item => item.id !== id);
+
+    // Release the selection helper and TransformControls binding BEFORE disposing the mesh
+    // they reference, so no gizmo/helper can linger on a released grid object.
+    selectPlacedItemById(null);
+
     const mesh = renderedItemMeshes.get(id);
     if (mesh) {
         scene.remove(mesh);
@@ -1495,11 +1615,11 @@ function removeSelectedPlacedItem() {
         renderedItemMeshes.delete(id);
     }
 
-    selectPlacedItemById(null);
     updateInventorySummary();
     renderPlacedItemsListUI();
     checkManualPlacementCollisions();
     updateStats();
+    requestRender();
 }
 
 function checkManualPlacementCollisions() {
@@ -2099,9 +2219,9 @@ function bindEvents() {
         }
     });
 
-    document.getElementById('bin-l').addEventListener('change', updateContainer3D);
-    document.getElementById('bin-w').addEventListener('change', updateContainer3D);
-    document.getElementById('bin-h').addEventListener('change', updateContainer3D);
+    document.getElementById('bin-l').addEventListener('change', handleBinDimensionsChange);
+    document.getElementById('bin-w').addEventListener('change', handleBinDimensionsChange);
+    document.getElementById('bin-h').addEventListener('change', handleBinDimensionsChange);
     document.getElementById('bin-empty-weight').addEventListener('change', () => {
         try { binWeightSettings.emptyWeight = readWeightInput('bin-empty-weight', 0, 100000); updateStats(); }
         catch (error) { showWarningModal('warning', '参数无效', error.message); }

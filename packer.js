@@ -417,6 +417,18 @@ class Packer {
         return { valid: errors.length === 0, errors };
     }
 
+    // Clamp an item's origin so its rotated extents fit within the bin on every axis.
+    // Used when the container dimensions change: every placed item is first pulled back to
+    // the new boundaries before its mesh/grid position is rebuilt. If an item's rotated
+    // extent exceeds a new bin dimension, the upper bound is negative and the axis collapses
+    // to 0; the item stays geometrically out of bounds and validatePackingResult reports it.
+    static clampItemToBin(item, binW, binH, binD) {
+        item.x = Math.max(0, Math.min(item.x, binW - item.rw));
+        item.y = Math.max(0, Math.min(item.y, binH - item.rh));
+        item.z = Math.max(0, Math.min(item.z, binD - item.rd));
+        return item;
+    }
+
     constructor(binW, binH, binD) {
         for (const [axis, value] of Object.entries({ binW, binH, binD })) {
             if (!Number.isFinite(value) || value <= 0) {
